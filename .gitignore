@@ -1,0 +1,10 @@
+*.exe
+*.pdb
+*.ilk
+*.rdi
+.claude/
+code/render/*.gen.c
+tags
+CLAUDE.md
+AGENTS.md
+.vscode
