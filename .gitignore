@@ -2,9 +2,11 @@
 *.pdb
 *.ilk
 *.rdi
+.cache/
 .claude/
+.agents/
 code/render/*.gen.c
 tags
 CLAUDE.md
 AGENTS.md
-.vscode
+.clangd

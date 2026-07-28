@@ -103,10 +103,17 @@ struct Win32_Entity
 	SYNCHRONIZATION_BARRIER native_barrier;
 	Win32_Legacy_Barrier legacy_barrier;
 	CRITICAL_SECTION mutex;
+	CONDITION_VARIABLE cond_var;
 	HANDLE hFile;
 	HWND hwnd;
 	b32 is_win7;
 };
+
+/* NOTE(yago.aispuro): definido a mano porque las funciones de barrera se resuelven por
+ * GetProcAddress para tolerar Win7, y no queremos depender de la versión del SDK */
+#ifndef SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY
+	#define SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY 0x01
+#endif
 
 /* TODO(cdecompilador): Implement a free list for g_win32_arena or implement the EntityPool
  * abstraction to enforce an arena of just 1 same size struct */
@@ -255,10 +262,10 @@ os_win32_initialize()
 	win32_load_functions();
 	InitializeCriticalSection(&g_win32_entity_mutex);
 
-	g_win32_arena.reserved   = g_page_size;
-	g_win32_arena.committed  = g_page_size;
-	g_win32_arena.base_address = os_mem_reserve(0, g_page_size);
-	os_mem_commit(g_win32_arena.base_address, g_page_size);
+	g_win32_arena.reserved   = g_page_size * 8;
+	g_win32_arena.committed  = g_page_size * 8;
+	g_win32_arena.base_address = os_mem_reserve(0, g_page_size * 8);
+	os_mem_commit(g_win32_arena.base_address, g_page_size * 8);
 #ifdef DEBUG
 	g_win32_arena.debug_owner_lane = (u32)-1;
 #endif
@@ -421,8 +428,63 @@ os_barrier_wait(OS_Barrier barrier)
 	Win32_Entity *win32_entity = (Win32_Entity *)(usize)barrier.value;
 	if (win32_entity != 0)
 	{
-		win32_barrier_enter(win32_entity_barrier_ptr(win32_entity), 0);
+		win32_barrier_enter(win32_entity_barrier_ptr(win32_entity),
+		                    SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY);
 	}
+}
+
+func OS_Mutex
+os_mutex_alloc(void)
+{
+	EnterCriticalSection(&g_win32_entity_mutex);
+		Win32_Entity *entity = push_struct(&g_win32_arena, Win32_Entity);
+	LeaveCriticalSection(&g_win32_entity_mutex);
+
+	InitializeCriticalSection(&entity->mutex);
+	return (OS_Mutex){ (u64)(usize)entity };
+}
+
+func void
+os_mutex_take(OS_Mutex mutex)
+{
+	assert(mutex.value != 0);
+	EnterCriticalSection(&((Win32_Entity *)(usize)mutex.value)->mutex);
+}
+
+func void
+os_mutex_drop(OS_Mutex mutex)
+{
+	assert(mutex.value != 0);
+	LeaveCriticalSection(&((Win32_Entity *)(usize)mutex.value)->mutex);
+}
+
+func OS_CondVar
+os_cond_var_alloc(void)
+{
+	EnterCriticalSection(&g_win32_entity_mutex);
+		Win32_Entity *entity = push_struct(&g_win32_arena, Win32_Entity);
+	LeaveCriticalSection(&g_win32_entity_mutex);
+
+	InitializeConditionVariable(&entity->cond_var);
+	return (OS_CondVar){ (u64)(usize)entity };
+}
+
+func b32
+os_cond_var_wait(OS_CondVar cond_var, OS_Mutex mutex, u32 timeout_ms)
+{
+	assert(cond_var.value != 0 && mutex.value != 0);
+
+	Win32_Entity *cond_var_entity = (Win32_Entity *)(usize)cond_var.value;
+	Win32_Entity *mutex_entity    = (Win32_Entity *)(usize)mutex.value;
+	return SleepConditionVariableCS(&cond_var_entity->cond_var,
+	                                &mutex_entity->mutex, (DWORD)timeout_ms) != 0;
+}
+
+func void
+os_cond_var_broadcast(OS_CondVar cond_var)
+{
+	assert(cond_var.value != 0);
+	WakeAllConditionVariable(&((Win32_Entity *)(usize)cond_var.value)->cond_var);
 }
 
 func void

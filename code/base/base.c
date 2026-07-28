@@ -108,11 +108,6 @@ func void *_arena_push(Arena *arena, usize size, usize alignment, b32 clear_to_z
 
 func void arena_clear(Arena *arena);
 
-struct Temp_Arena
-{
-    Arena *arena;
-    usize saved_used;
-};
 
 struct String8
 {
@@ -129,11 +124,6 @@ struct String16
 func String8 _push_stringf(Arena *arena, char *fmt, ...);
 #define push_stringf(arena, fmt, ...) _push_stringf(arena, fmt, ##__VA_ARGS__)
 
-/* Thread-local scratch arena system */
-#define scratch_arena_count 4
-#define scratch_arena_size mb(4)
-#define max_broadcast_size kb(16)
-
 /* NOTE(cdecompilador): annoying that i have to do this */
 struct OS_Barrier
 {
@@ -145,6 +135,27 @@ struct OS_File
 	u64 value;
 };
 
+struct OS_Mutex
+{
+	u64 value;
+};
+
+struct OS_CondVar
+{
+	u64 value;
+};
+
+/* Thread scoped operations  */
+
+struct Temp_Arena
+{
+    Arena *arena;
+    usize saved_used;
+};
+
+#define scratch_arena_count 4
+#define scratch_arena_size mb(4)
+#define max_broadcast_size kb(16)
 func Temp_Arena temp_arena_get(Arena *arena);
 func void temp_arena_release(Temp_Arena ta);
 func void tc_initialize(u32 lane_index);
@@ -152,12 +163,11 @@ func Arena * tc_get_scratch_arena(void);
 func void tc_release_scratch_arena(Arena *);
 func void tc_lane_barrier_wait(void *broadcast_ptr, u64 broadcast_size, u64 broadcast_src_lane_index);
 
-#ifndef UNIT_TEST
+/* Atomic operations */
 #define atomic_add_i64(ptr, val) _InterlockedExchangeAdd64((volatile i64*)(ptr), (val))
 #define atomic_cas_ptr(ptr, expected, desired) \
     _InterlockedCompareExchangePointer((void *volatile *)(ptr), (desired), (expected))
 #define atomic_add_u32(ptr, val) _InterlockedExchangeAdd((volatile long*)(ptr), (val))
-#endif
 
 func void lane_range(usize work_values_count, usize *range_start, usize *range_end);
 
@@ -378,6 +388,138 @@ temp_arena_release(Temp_Arena ta)
 		mem_clear(ta.arena->base_address + ta.saved_used, ta.arena->used - ta.saved_used);
 #endif
     ta.arena->used = ta.saved_used;
+}
+
+/* Ring buffers */
+
+struct Ring
+{
+	u8   *base_address;
+	usize size;
+	usize write_pos;
+	usize read_pos;
+};
+
+struct GuardedRing
+{
+	Ring       ring;
+	OS_Mutex   mutex;
+	OS_CondVar cond_var;
+};
+
+func usize
+wrapped_write(u8 *ring_base_address, usize ring_size, usize ring_pos,
+              void *src_data, usize src_data_size)
+{
+	usize ring_offset        = ring_pos % ring_size;
+	usize bytes_before_split = ring_size - ring_offset;
+	usize pre_split_bytes    = min(bytes_before_split, src_data_size);
+	usize post_split_bytes   = src_data_size - pre_split_bytes;
+
+	mem_copy(ring_base_address + ring_offset, src_data, pre_split_bytes);
+	mem_copy(ring_base_address, (u8 *)src_data + pre_split_bytes, post_split_bytes);
+
+	return src_data_size;
+}
+
+func usize
+wrapped_read(u8 *ring_base_address, usize ring_size, usize ring_pos,
+             void *dst_data, usize read_size)
+{
+	usize ring_offset        = ring_pos % ring_size;
+	usize bytes_before_split = ring_size - ring_offset;
+	usize pre_split_bytes    = min(bytes_before_split, read_size);
+	usize post_split_bytes   = read_size - pre_split_bytes;
+
+	mem_copy(dst_data, ring_base_address + ring_offset, pre_split_bytes);
+	mem_copy((u8 *)dst_data + pre_split_bytes, ring_base_address, post_split_bytes);
+
+	return read_size;
+}
+
+func GuardedRing
+guarded_ring_make(u8 *base_address, usize size)
+{
+	GuardedRing result = {0};
+	result.ring.base_address = base_address;
+	result.ring.size         = size;
+	result.mutex             = os_mutex_alloc();
+	result.cond_var          = os_cond_var_alloc();
+	return result;
+}
+
+/* NOTE(yago.aispuro): timeout_ms == 0 es el camino no bloqueante, no toca la condition variable */
+func b32
+guarded_ring_push_or_wait(GuardedRing *guarded_ring, void *message, usize message_size,
+                          u32 timeout_ms)
+{
+	b32 pushed = 0;
+	Ring *ring = &guarded_ring->ring;
+
+	os_mutex_take(guarded_ring->mutex);
+	for (;;)
+	{
+		usize bytes_unconsumed = ring->write_pos - ring->read_pos;
+		usize bytes_available  = ring->size - bytes_unconsumed;
+		if (bytes_available >= sizeof(message_size) + message_size)
+		{
+			ring->write_pos += wrapped_write(ring->base_address, ring->size, ring->write_pos,
+			                                 &message_size, sizeof(message_size));
+			ring->write_pos += wrapped_write(ring->base_address, ring->size, ring->write_pos,
+			                                 message, message_size);
+			pushed = 1;
+			break;
+		}
+
+		if (timeout_ms == 0)
+			break;
+		if (!os_cond_var_wait(guarded_ring->cond_var, guarded_ring->mutex, timeout_ms))
+			break;
+	}
+	os_mutex_drop(guarded_ring->mutex);
+
+	if (pushed)
+		os_cond_var_broadcast(guarded_ring->cond_var);
+
+	return pushed;
+}
+
+func b32
+guarded_ring_pop_or_wait(GuardedRing *guarded_ring, void *message_out, usize message_out_size,
+                         u32 timeout_ms)
+{
+	b32 popped = 0;
+	Ring *ring = &guarded_ring->ring;
+
+	os_mutex_take(guarded_ring->mutex);
+	for (;;)
+	{
+		usize bytes_unconsumed = ring->write_pos - ring->read_pos;
+		if (bytes_unconsumed >= sizeof(usize))
+		{
+			usize message_size = 0;
+			ring->read_pos += wrapped_read(ring->base_address, ring->size, ring->read_pos,
+			                               &message_size, sizeof(message_size));
+
+			usize copy_size = min(message_size, message_out_size);
+			ring->read_pos += wrapped_read(ring->base_address, ring->size, ring->read_pos,
+			                               message_out, copy_size);
+			ring->read_pos += message_size - copy_size;
+			popped = 1;
+			break;
+		}
+
+		if (timeout_ms == 0)
+			break;
+		if (!os_cond_var_wait(guarded_ring->cond_var, guarded_ring->mutex, timeout_ms))
+			break;
+	}
+	os_mutex_drop(guarded_ring->mutex);
+
+	if (popped)
+		os_cond_var_broadcast(guarded_ring->cond_var);
+
+	return popped;
 }
 
 

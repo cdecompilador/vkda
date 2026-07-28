@@ -32,26 +32,29 @@ r_window_unequip(R_Handle window)
 }
 
 func void
-_r_sw_resize_if_needed(R_SW_Window *base)
+r_window_resize_target(R_Handle window, R_Frame *frame)
 {
-	HWND hwnd = os_window_get_handle()->hwnd;
-	RECT rc;
-	GetClientRect(hwnd, &rc);
-	u32 w = (u32)(rc.right - rc.left);
-	u32 h = (u32)(rc.bottom - rc.top);
-	if (w == base->width && h == base->height) return;
-	if (w == 0 || h == 0) return;
+	(void)window;
+	R_SW_Window *target = &frame->target;
 
-	usize new_size = (usize)w * h * sizeof(u32);
-	if (new_size > base->pixels_reserved)
+	HWND hwnd = os_window_get_handle()->hwnd;
+	RECT client_rect;
+	GetClientRect(hwnd, &client_rect);
+	u32 width  = (u32)(client_rect.right - client_rect.left);
+	u32 height = (u32)(client_rect.bottom - client_rect.top);
+	if (width == target->width && height == target->height) return;
+	if (width == 0 || height == 0) return;
+
+	usize new_size = (usize)width * height * sizeof(u32);
+	if (new_size > target->pixels_reserved)
 	{
-		os_mem_release(base->pixels, base->pixels_reserved);
-		base->pixels_reserved = new_size * 2;
-		base->pixels = (u32 *)os_mem_reserve(0, base->pixels_reserved);
+		os_mem_release(target->pixels, target->pixels_reserved);
+		target->pixels_reserved = new_size * 2;
+		target->pixels = (u32 *)os_mem_reserve(0, target->pixels_reserved);
 	}
-	os_mem_commit(base->pixels, new_size);
-	base->width  = w;
-	base->height = h;
+	os_mem_commit(target->pixels, new_size);
+	target->width  = width;
+	target->height = height;
 }
 
 func void
@@ -71,23 +74,13 @@ _r_sw_blit(Win32_R_SW_Window *win, R_SW_Window *target)
 }
 
 func void
-r_window_present_frame(R_Handle window, R_Frame *frame)
+r_frame_rasterize(R_Frame *frame)
 {
-	Win32_R_SW_Window *win = (Win32_R_SW_Window *)(usize)window.v;
 	R_SW_Window *target = &frame->target;
 	R_PassList *passes = frame->passes;
 
-	if (lane_index() == 0)
-		_r_sw_resize_if_needed(target);
-	lane_sync();
-
 	if (target->width == 0 || target->height == 0 || passes == 0)
-	{
-		lane_sync();
-		lane_sync();
-		lane_sync();
 		return;
-	}
 
 	/* Find the divisor pair of lane_count() producing the most square cells */
 	usize lc = (usize)lane_count();
@@ -133,6 +126,12 @@ r_window_present_frame(R_Handle window, R_Frame *frame)
 	for (R_PassNode *pass_node = passes->first; pass_node != 0; pass_node = pass_node->next)
 	{
 		R_Pass *pass = &pass_node->val;
+
+		if (pass->kind == R_PassKind_Blur)
+		{
+			_r_sw_rasterize_blur(target, pass->params_blur, lane_clip, pass->blend_mode);
+			continue;
+		}
 
 		R_BatchGroup2DList *groups = 0;
 		if (pass->kind == R_PassKind_UI)    groups = &pass->params_ui->groups;
@@ -279,9 +278,16 @@ r_window_present_frame(R_Handle window, R_Frame *frame)
 #endif
 
 	lane_sync();
+}
 
-	if (lane_index() == 0)
-		_r_sw_blit(win, target);
+func void
+r_window_present_frame(R_Handle window, R_Frame *frame)
+{
+	Win32_R_SW_Window *win = (Win32_R_SW_Window *)(usize)window.v;
+	R_SW_Window *target = &frame->target;
 
-	lane_sync();
+	if (target->width == 0 || target->height == 0)
+		return;
+
+	_r_sw_blit(win, target);
 }

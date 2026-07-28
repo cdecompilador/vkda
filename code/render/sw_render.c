@@ -71,7 +71,6 @@ _r_sw_bpp(enum R_Tex2DFormat fmt)
 r_hook R_Handle
 r_tex2d_alloc(enum R_ResourceKind kind, Vec2S32 size, enum R_Tex2DFormat format, void *data)
 {
-	assert(lane_index() == 0);
 	u32   bpp   = _r_sw_bpp(format);
 	usize psz   = (usize)size.x * (usize)size.y * bpp;
 	usize total = sizeof(R_SW_Tex2D) + psz;
@@ -93,7 +92,6 @@ r_tex2d_alloc(enum R_ResourceKind kind, Vec2S32 size, enum R_Tex2DFormat format,
 r_hook void
 r_tex2d_release(R_Handle texture)
 {
-	assert(lane_index() == 0);
 	R_SW_Tex2D *tex = _r_sw_tex_from_handle(texture);
 	if (!tex) return;
 	usize total = sizeof(R_SW_Tex2D) + (usize)tex->size.x * tex->size.y * _r_sw_bpp(tex->format);
@@ -223,6 +221,29 @@ _r_sw_sqrt(float x)
 	u.i = (1 << 29) + (u.i >> 1) - (1 << 22);
 	u.f = 0.5f * (u.f + x / u.f);
 	u.f = 0.5f * (u.f + x / u.f);
+	return u.f;
+}
+
+func f32
+_r_sw_expf_neg(f32 x)
+{
+	// NOTE(user): fast e^(-x) for x >= 0, no math.h required.
+	// Range reduction: x = n*ln2 + r, then e^(-x) = e^(-r) / 2^n.
+	// Degree-4 poly for e^(-r) on [0,ln2]; exponent shift for 2^(-n).
+	if (x <= 0.f) return 1.f;
+	if (x > 88.f) return 0.f;
+	f32 ln2_inv = 1.4426950408f;
+	f32 ln2     = 0.6931471806f;
+	u32 n = (u32)(x * ln2_inv);
+	f32 r = x - (f32)n * ln2;
+	f32 p = 1.f + r * (-1.f + r * (0.5f + r * (-0.16666667f + r * 0.041666667f)));
+	// NOTE(user): clamp to 1 to guard against poly slightly exceeding 1.0 near r=0
+	if (p > 1.f) p = 1.f;
+	union { f32 f; u32 i; } u;
+	u.f = p;
+	u32 exp_field = (u.i >> 23) & 0xFFu;
+	if (n >= (u32)exp_field) return 0.f;
+	u.i -= (n << 23);
 	return u.f;
 }
 
@@ -598,84 +619,6 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 	                         {3.f, -6.f, 3.f, 0.f},
 	                         {-1.f, 3.f, -3.f, 1.f}}};
 
-	if (inst->filled)
-	{
-		u32 fill_rgb = _r_sw_pack_color(inst->fill_color);
-		u32 src_a8 = (u32)(inst->fill_color.w * 255.f + 0.5f);
-		i32 by0 = (i32)inst->bounds.min.y;
-		i32 by1 = (i32)inst->bounds.max.y;
-		if (by0 < cy0) by0 = cy0;
-		if (by1 > cy1) by1 = cy1;
-		if (by0 < 0) by0 = 0;
-		if (by1 > wh) by1 = wh;
-
-		for (i32 y = by0; y < by1; y++)
-		{
-			float x_hits[64];
-			u32 hit_count = 0;
-			float fy = (float)y + 0.5f;
-
-			for (SplineBucket *b = inst->spline_first; b != 0; b = b->next)
-			{
-				for (u32 si = 0; si < b->segment_count && hit_count < 60; si++)
-				{
-					Vec2F32 q0 = b->points[3*si+0];
-					Vec2F32 q1 = b->points[3*si+1];
-					Vec2F32 q2 = b->points[3*si+2];
-					Vec2F32 q3 = b->points[3*si+3];
-
-					Rng2F32 seg_bb = bezier3_bounds(q0, q1, q2, q3);
-					if (fy < seg_bb.min.y || fy > seg_bb.max.y) continue;
-
-					Vec4F32 bx = mat4x4f_mul_v4f(bernstein, v4f(q0.x, q1.x, q2.x, q3.x));
-					Vec4F32 byv = mat4x4f_mul_v4f(bernstein, v4f(q0.y, q1.y, q2.y, q3.y));
-
-					float roots[3];
-					u32 rc = cubic_roots_01(byv.w, byv.z, byv.y, byv.x - fy, roots);
-					for (u32 ri = 0; ri < rc && hit_count < 64; ri++)
-					{
-						float t = roots[ri];
-						if (t >= 1.f - 1e-4f) continue;
-						float t2 = t * t;
-						float t3 = t2 * t;
-						x_hits[hit_count++] = bx.x + bx.y*t + bx.z*t2 + bx.w*t3;
-					}
-				}
-				if (b == inst->spline_last) break;
-			}
-
-			for (u32 i = 1; i < hit_count; i++)
-			{
-				float key = x_hits[i];
-				u32 j = i;
-				while (j > 0 && x_hits[j - 1] > key)
-				{
-					x_hits[j] = x_hits[j - 1];
-					j--;
-				}
-				x_hits[j] = key;
-			}
-
-			for (u32 i = 0; i + 1 < hit_count; i += 2)
-			{
-				float xl = x_hits[i];
-				float xr = x_hits[i + 1];
-				i32 x_lo = (i32)floorf(xl);
-				i32 x_hi = (i32)ceilf(xr);
-				if (x_lo < cx0) x_lo = cx0;
-				if (x_hi > cx1) x_hi = cx1;
-				if (x_lo < 0) x_lo = 0;
-				if (x_hi > ww) x_hi = ww;
-				u32 *row = win->pixels + y * win->width;
-				for (i32 x = x_lo; x < x_hi; x++)
-				{
-					f32 cov = min((f32)(x + 1), xr) - max((f32)x, xl);
-					_r_sw_blend_pixel(row + x, fill_rgb, src_a8, blend_mode, cov);
-				}
-			}
-		}
-	}
-
 	if (stroke_a8 < 1) return;
 
 	R_SW_StrokeTarget stroke_target = {0};
@@ -988,6 +931,91 @@ _r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip,
 			if (stroke_byte > 0) _r_sw_blend_pixel(row + px, cont_rgb, cont_a8, blend_mode, (f32)stroke_byte / 127.f);
 		}
 	}
+}
+
+func void
+_r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *p,
+                     Rng2F32 clip, enum R_BlendMode blend_mode)
+{
+	// NOTE(user): Gaussian-blurred texture blit. Each lane clips [dst] to its tile.
+	// Alpha from the blurred texture sample drives blending via blend_mode.
+	if (p->blur_size <= 0.f || p->tex.v == 0) return;
+
+	R_SW_Tex2D *tex = _r_sw_tex_from_handle(p->tex);
+	if (tex == 0) return;
+
+	// Intersect dst with lane clip
+	Rng2F32 dst = p->dst;
+	i32 x0 = (i32)(dst.min.x > clip.min.x ? dst.min.x : clip.min.x);
+	i32 y0 = (i32)(dst.min.y > clip.min.y ? dst.min.y : clip.min.y);
+	i32 x1 = (i32)(dst.max.x < clip.max.x ? dst.max.x : clip.max.x);
+	i32 y1 = (i32)(dst.max.y < clip.max.y ? dst.max.y : clip.max.y);
+	if (x0 >= x1 || y0 >= y1) return;
+
+	// Kernel: radius = ceil(3 * sigma), capped at 8 → max 17×17 = 289 taps
+	i32 kr = (i32)(3.f * p->blur_size + 0.9999f);
+	if (kr > 8) kr = 8;
+	i32 kd = 2 * kr + 1;
+
+	// Compute kernel weights once into scratch (not per pixel)
+	Temp_Arena scratch = get_scratch();
+	f32 *kweights = push_array(scratch.arena, f32, (usize)(kd * kd));
+
+	f32 sig2_inv = 1.f / (2.f * p->blur_size * p->blur_size);
+	f32 wsum = 0.f;
+	for (i32 ky = -kr; ky <= kr; ky++)
+	{
+		for (i32 kx = -kr; kx <= kr; kx++)
+		{
+			f32 w = _r_sw_expf_neg((f32)(kx*kx + ky*ky) * sig2_inv);
+			kweights[(ky + kr) * kd + (kx + kr)] = w;
+			wsum += w;
+		}
+	}
+	f32 inv_wsum = 1.f / wsum;
+
+	// UV mapping: dst screen pixel → src texture UV
+	f32 dst_w  = dst.max.x - dst.min.x;
+	f32 dst_h  = dst.max.y - dst.min.y;
+	f32 du_dx  = (p->src.max.x - p->src.min.x) / dst_w;
+	f32 dv_dy  = (p->src.max.y - p->src.min.y) / dst_h;
+	f32 du_tap = 1.f / (f32)tex->size.x; // one texel step in U
+	f32 dv_tap = 1.f / (f32)tex->size.y; // one texel step in V
+
+	for (i32 y = y0; y < y1; y++)
+	{
+		f32 v0 = p->src.min.y + ((f32)y + 0.5f - dst.min.y) * dv_dy;
+		for (i32 x = x0; x < x1; x++)
+		{
+			f32 u0 = p->src.min.x + ((f32)x + 0.5f - dst.min.x) * du_dx;
+			f32 acc_r = 0.f, acc_g = 0.f, acc_b = 0.f, acc_a = 0.f;
+
+			for (i32 ky = -kr; ky <= kr; ky++)
+			{
+				for (i32 kx = -kr; kx <= kr; kx++)
+				{
+					f32 w = kweights[(ky + kr) * kd + (kx + kr)] * inv_wsum;
+					Vec4F32 s = _r_sw_tex_sample_rgba8(tex,
+						u0 + (f32)kx * du_tap,
+						v0 + (f32)ky * dv_tap,
+						1); // nearest; bilinear would cost 4× per tap
+					acc_r += s.x * w;
+					acc_g += s.y * w;
+					acc_b += s.z * w;
+					acc_a += s.w * w;
+				}
+			}
+
+			// Pack blurred RGB and use blurred alpha for blend_mode-aware write
+			u32 src_rgb = _r_sw_pack_color(v4f(acc_r, acc_g, acc_b, 0.f));
+			u32 src_a8  = (u32)(acc_a * 255.f + 0.5f);
+			if (src_a8 > 255) src_a8 = 255;
+			_r_sw_blend_pixel(&win->pixels[(usize)y * win->width + (usize)x],
+							  src_rgb, src_a8, blend_mode, 1.f);
+		}
+	}
+
+	release_scratch(scratch);
 }
 
 #ifdef VKDA_WIN
