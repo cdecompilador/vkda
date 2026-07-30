@@ -1,4 +1,4 @@
-# Vulkan Drawing App (it doesn't have vulkan yet)
+# Vulkan Drawing App (it doesn't use vulkan yet, just software rendering)
 
 ## Modules
 
@@ -11,4 +11,3 @@
 - **`vkda/vkda.c`** — Unity build root and app logic: includes all modules in order, defines `fnt_draw_glyph`, main loop in `startup()`.
 - **`vkda/win32_vkda.c`** — Win32 entry point: spawns worker threads, initializes barrier and broadcast memory.
 - **`fnt/font_data.gen.c`**, **`render/comic_sans_font.gen.c`** — Generated glyph data. Do not edit.
-- **`code/fwd.h`** — Auto-generated forward declarations by `fwd.exe`. Do not edit.

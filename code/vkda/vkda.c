@@ -1,30 +1,30 @@
-#include <stdint.h>
-#include <math.h>
-#ifdef VKDA_WIN
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "../base/base.h"
+#include "../os/os.h"
+#include "../render/render.h"
+#ifdef VKDA_SW_R
+#include "../render/sw_render.h"
 #endif
-
-typedef uint8_t  u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int8_t   i8;
-typedef int16_t  i16;
-typedef int32_t  i32;
-typedef int64_t  i64;
-typedef size_t   usize;
-typedef u32      b32;
-typedef float    f32;
-typedef double   f64;
-
-#include "../fwd.h"
+#if defined(VKDA_WIN) && defined(VKDA_SW_R)
+#include "../render/win32_render.h"
+#endif
+#include "../fnt/font.h"
+#include "../draw/draw.h"
+#include "vkda.h"
 
 #include "../base/base.c"
 #include "../os/os.c"
+#include "../render/render.c"
+#include "../fnt/font_data.gen.c"
+#include "../fnt/font.c"
+#ifdef VKDA_SW_R
+#include "../render/sw_render.c"
+#endif
+#if defined(VKDA_WIN) && defined(VKDA_SW_R)
+#include "../render/win32_render.c"
+#endif
 #include "../draw/draw.c"
 
-func String8
+root_function String8
 app_build_title(Arena *arena, float dt)
 {
 	u32 dt_ms = (u32)(dt * 1000.f + 0.5f);
@@ -34,7 +34,7 @@ app_build_title(Arena *arena, float dt)
 
 global_variable R_Handle g_test_img = {0};
 
-func void
+root_function void
 main_entry(char **argv, usize argc)
 {
 	(void)argv;
@@ -44,10 +44,10 @@ main_entry(char **argv, usize argc)
 
 	/* Create and configure window for rendering */
 	os_window_open(S("vkda"));
-	Arena render_arena = init_big_arena();
-	fnt_cache_init(&render_arena);
+	Arena *render_arena = arena_alloc(.name = S("render"));
+	fnt_cache_init(render_arena);
 	r_target_dt = 1.f / 60.f;
-	R_Handle r_window = r_window_equip(&render_arena);
+	R_Handle r_window = r_window_equip(render_arena);
 
 	/* Load test image */
 	Temp_Arena texture_scratch = get_scratch();
@@ -108,6 +108,40 @@ main_entry(char **argv, usize argc)
 		         g_test_img, v4f(1.f, 0.4f, 0.4f, 1.f), 0.f);
 		dr_pop_tex_sample_kind();
 
+		dr_blur(rng2f(v2f(220, 200), v2f(480, 360)), rng2f(v2f(0, 0), v2f(1, 1)),
+				g_test_img, 4.0f);
+
+		{
+		  f32 kappa = 0.5523f;
+		  f32 cx = 620.f, cy = 440.f, r_out = 38.f, r_in = 20.f;
+		  dr_stroke(v4f_0(), 0.f);
+		  dr_begin_path();
+		  dr_move_to(v2f(cx + r_out, cy));
+		  dr_bezier_to(v2f(cx + r_out, cy + r_out*kappa), v2f(cx + r_out*kappa, cy + r_out), v2f(cx, cy + r_out));
+		  dr_bezier_to(v2f(cx - r_out*kappa, cy + r_out), v2f(cx - r_out, cy + r_out*kappa), v2f(cx - r_out, cy));
+		  dr_bezier_to(v2f(cx - r_out, cy - r_out*kappa), v2f(cx - r_out*kappa, cy - r_out), v2f(cx, cy - r_out));
+		  dr_bezier_to(v2f(cx + r_out*kappa, cy - r_out), v2f(cx + r_out, cy - r_out*kappa), v2f(cx + r_out, cy));
+		  dr_move_to(v2f(cx + r_in, cy));
+		  dr_bezier_to(v2f(cx + r_in, cy - r_in*kappa), v2f(cx + r_in*kappa, cy - r_in), v2f(cx, cy - r_in));
+		  dr_bezier_to(v2f(cx - r_in*kappa, cy - r_in), v2f(cx - r_in, cy - r_in*kappa), v2f(cx - r_in, cy));
+		  dr_bezier_to(v2f(cx - r_in, cy + r_in*kappa), v2f(cx - r_in*kappa, cy + r_in), v2f(cx - r_in + r_in, cy + r_in));
+		  dr_bezier_to(v2f(cx + r_in*kappa, cy + r_in), v2f(cx + r_in, cy + r_in*kappa), v2f(cx + r_in, cy));
+		  dr_fill(v4f(1.f, 0.85f, 0.2f, 1.f));
+		}
+
+		{
+		  f32 scx = 730.f, scy = 440.f, sr = 38.f;
+		  f32 star_x[5] = { 0.f, 0.5878f, -0.9511f, 0.9511f, -0.5878f };
+		  f32 star_y[5] = { -1.f, 0.8090f, -0.3090f, -0.3090f, 0.8090f };
+		  dr_stroke(v4f_0(), 0.f);
+		  dr_begin_path();
+		  dr_move_to(v2f(scx + sr * star_x[0], scy + sr * star_y[0]));
+		  for (u32 star_index = 1; star_index < 5; star_index++)
+			dr_line_to(v2f(scx + sr * star_x[star_index], scy + sr * star_y[star_index]));
+		  dr_close_path();
+		  dr_fill(v4f(0.4f, 0.8f, 1.f, 1.f));
+		}
+
 		dr_bucket_pop();
 
 		r_window_submit(r_window, &bucket->passes);
@@ -123,7 +157,7 @@ main_entry(char **argv, usize argc)
 	dr_submit_quit();
 }
 
-func void
+root_function void
 detached_entry(void)
 {
 	dr_reset();

@@ -1,4 +1,6 @@
-// Redirect stb_image allocator to OS virtual memory (no stdlib malloc)
+#include "sw_render.h"
+
+/* NOTE(yago.aispuro): Redirect stb_image allocator to OS virtual memory (no stdlib malloc) */
 static void *_stbi_alloc(usize sz)
 {
 	void *p = os_mem_reserve(0, sz + sizeof(usize));
@@ -35,14 +37,6 @@ static void _stbi_free(void *p)
 #define STBI_ONLY_BMP
 #define STB_IMAGE_IMPLEMENTATION
 #include "../../third_party/stb/stb_image.h"
-
-struct R_SW_Tex2D
-{
-	Vec2S32            size;
-	enum R_ResourceKind kind;
-	enum R_Tex2DFormat  format;
-	// pixel data follows immediately after struct in memory
-};
 
 static u8 *
 _r_sw_tex_pixels(R_SW_Tex2D *tex)
@@ -212,7 +206,7 @@ _r_sw_tex_sample_rgba8(R_SW_Tex2D *tex, float u, float v, b32 nearest)
 	}
 }
 
-func float
+internal_function float
 _r_sw_sqrt(float x)
 {
 	if (x <= 0.0f) return 0.0f;
@@ -224,7 +218,7 @@ _r_sw_sqrt(float x)
 	return u.f;
 }
 
-func f32
+internal_function f32
 _r_sw_expf_neg(f32 x)
 {
 	// NOTE(user): fast e^(-x) for x >= 0, no math.h required.
@@ -247,7 +241,7 @@ _r_sw_expf_neg(f32 x)
 	return u.f;
 }
 
-func u32
+internal_function u32
 _r_sw_pack_color(Vec4F32 c)
 {
 	u32 r = (u32)(c.x * 255.f + 0.5f);
@@ -259,7 +253,7 @@ _r_sw_pack_color(Vec4F32 c)
 	return (r << 16) | (g << 8) | b;
 }
 
-func void
+internal_function void
 _r_sw_blend_pixel(u32 *dst, u32 src_rgb, u32 src_a8, enum R_BlendMode mode, f32 coverage)
 {
 	u32 sa = (u32)(src_a8 * coverage + 0.5f);
@@ -303,7 +297,7 @@ _r_sw_blend_pixel(u32 *dst, u32 src_rgb, u32 src_a8, enum R_BlendMode mode, f32 
 	}
 }
 
-func void
+internal_function void
 _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
                      R_BatchGroup2DParams *params,
                      Rng2F32 clip, enum R_BlendMode blend_mode)
@@ -427,27 +421,13 @@ _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
 	}
 }
 
-func float
+internal_function float
 _r_sw_fabs(float x)
 {
 	return x < 0.f ? -x : x;
 }
 
-struct R_SW_StrokeTarget
-{
-	i32  clip_x0, clip_y0, clip_x1, clip_y1;
-	u32 *fb_pixels;
-	u32  fb_stride;
-	u32  fb_rgb;
-	u32  fb_a8;
-	enum R_BlendMode fb_mode;
-	u8  *atlas;
-	u32  atlas_stride;
-	u32  atlas_ox;
-	u32  atlas_oy;
-};
-
-func void
+internal_function void
 _r_sw_wu_line(R_SW_StrokeTarget *target,
               f32 fx0, f32 fy0, f32 fx1, f32 fy1,
               f32 half_f)
@@ -506,7 +486,7 @@ _r_sw_wu_line(R_SW_StrokeTarget *target,
 	}
 }
 
-func void
+internal_function void
 _r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_BlendMode blend_mode)
 {
 	Vec4F32 px = v4f(inst->p0.x, inst->p1.x, inst->p2.x, inst->p3.x);
@@ -564,7 +544,7 @@ _r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum 
 		_r_sw_wu_line(&target, prev_x, prev_y, last_x, last_y, half_f);
 }
 
-func void
+internal_function void
 _r_sw_stroke_bezier_segment(R_SW_StrokeTarget *target, Vec2F32 sp0, Vec2F32 sp1, Vec2F32 sp2, Vec2F32 sp3,
                             f32 half_f)
 {
@@ -604,12 +584,14 @@ _r_sw_stroke_bezier_segment(R_SW_StrokeTarget *target, Vec2F32 sp0, Vec2F32 sp1,
 		_r_sw_wu_line(target, prev_x, prev_y, sp3.x, sp3.y, half_f);
 }
 
-func void
+internal_function void
 _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_BlendMode blend_mode)
 {
 	f32  half_f       = inst->thickness * 0.5f + 0.5f;
 	u32  stroke_rgb   = _r_sw_pack_color(inst->color);
 	u32  stroke_a8    = (u32)(inst->color.w * 255.f + 0.5f);
+	u32  fill_rgb     = _r_sw_pack_color(inst->fill_color);
+	u32  fill_a8      = (u32)(inst->fill_color.w * 255.f + 0.5f);
 	i32 cx0 = (i32)clip.min.x, cy0 = (i32)clip.min.y;
 	i32 cx1 = (i32)clip.max.x, cy1 = (i32)clip.max.y;
 	i32 ww  = (i32)win->width,  wh  = (i32)win->height;
@@ -618,6 +600,138 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 	                         {-3.f, 3.f, 0.f, 0.f},
 	                         {3.f, -6.f, 3.f, 0.f},
 	                         {-1.f, 3.f, -3.f, 1.f}}};
+
+	if (cx0 < 0)  cx0 = 0;
+	if (cy0 < 0)  cy0 = 0;
+	if (cx1 > ww) cx1 = ww;
+	if (cy1 > wh) cy1 = wh;
+
+	if (fill_a8 >= 1)
+	{
+		i32 y_begin = (i32)inst->bounds.min.y;
+		i32 y_end   = (i32)inst->bounds.max.y + 1;
+		if (y_begin < cy0) y_begin = cy0;
+		if (y_end   > cy1) y_end   = cy1;
+
+		for (i32 y = y_begin; y < y_end; y++)
+		{
+			float hit_x[256];
+			i32   hit_dir[256];
+			u32   hit_count = 0;
+			float fy = (float)y + 0.5f;
+
+			for (SplineBucket *b = inst->spline_first; b != 0; b = b->next)
+			{
+				for (u32 si = 0; si < b->segment_count && hit_count < 256; si++)
+				{
+					Vec2F32 q0 = b->points[3*si+0];
+					Vec2F32 q1 = b->points[3*si+1];
+					Vec2F32 q2 = b->points[3*si+2];
+					Vec2F32 q3 = b->points[3*si+3];
+
+					Vec4F32 bx  = mat4x4f_mul_v4f(bernstein, v4f(q0.x, q1.x, q2.x, q3.x));
+					Vec4F32 byv = mat4x4f_mul_v4f(bernstein, v4f(q0.y, q1.y, q2.y, q3.y));
+
+					float split_t[4];
+					u32   split_count = 0;
+					split_t[split_count++] = 0.f;
+
+					float dqa = 3.f * byv.w;
+					float dqb = 2.f * byv.z;
+					float dqc = byv.y;
+					if (dqa > 1e-9f || dqa < -1e-9f)
+					{
+						float disc = dqb * dqb - 4.f * dqa * dqc;
+						if (disc > 0.f)
+						{
+							float sq    = _r_sw_sqrt(disc);
+							float inv2a = 0.5f / dqa;
+							float te0   = (-dqb - sq) * inv2a;
+							float te1   = (-dqb + sq) * inv2a;
+							if (te0 > te1) { float tmp = te0; te0 = te1; te1 = tmp; }
+							if (te0 > 0.f && te0 < 1.f) split_t[split_count++] = te0;
+							if (te1 > 0.f && te1 < 1.f && te1 > split_t[split_count-1])
+								split_t[split_count++] = te1;
+						}
+					}
+					else if (dqb > 1e-9f || dqb < -1e-9f)
+					{
+						float te0 = -dqc / dqb;
+						if (te0 > 0.f && te0 < 1.f) split_t[split_count++] = te0;
+					}
+					split_t[split_count++] = 1.f;
+
+					for (u32 ai = 0; ai + 1 < split_count && hit_count < 256; ai++)
+					{
+						float ta = split_t[ai];
+						float tb = split_t[ai + 1];
+						float ya = ai == 0 ? q0.y
+						         : byv.x + byv.y*ta + byv.z*ta*ta + byv.w*ta*ta*ta;
+						float yb = ai + 2 == split_count ? q3.y
+						         : byv.x + byv.y*tb + byv.z*tb*tb + byv.w*tb*tb*tb;
+						if (ya == yb) continue;
+
+						float y_lo = ya < yb ? ya : yb;
+						float y_hi = ya < yb ? yb : ya;
+						if (fy < y_lo || fy >= y_hi) continue;
+
+						float lo = ta, hi = tb;
+						for (i32 it = 0; it < 24; it++)
+						{
+							float tm = 0.5f * (lo + hi);
+							float ym = byv.x + byv.y*tm + byv.z*tm*tm + byv.w*tm*tm*tm;
+							if ((ym < fy) == (ya < yb)) lo = tm; else hi = tm;
+						}
+						float tr = 0.5f * (lo + hi);
+
+						hit_x[hit_count]   = bx.x + bx.y*tr + bx.z*tr*tr + bx.w*tr*tr*tr;
+						hit_dir[hit_count] = ya < yb ? 1 : -1;
+						hit_count++;
+					}
+				}
+				if (b == inst->spline_last) break;
+			}
+
+			for (u32 i = 1; i < hit_count; i++)
+			{
+				float key_x = hit_x[i];
+				i32   key_d = hit_dir[i];
+				u32 j = i;
+				while (j > 0 && hit_x[j - 1] > key_x)
+				{
+					hit_x[j]   = hit_x[j - 1];
+					hit_dir[j] = hit_dir[j - 1];
+					j--;
+				}
+				hit_x[j]   = key_x;
+				hit_dir[j] = key_d;
+			}
+
+			u32 *row = win->pixels + y * win->width;
+			i32   winding    = 0;
+			float span_start = 0.f;
+			for (u32 i = 0; i < hit_count; i++)
+			{
+				i32 prev_winding = winding;
+				winding += hit_dir[i];
+				if (prev_winding == 0 && winding != 0) { span_start = hit_x[i]; continue; }
+				if (prev_winding == 0 || winding != 0) continue;
+
+				float xl = span_start;
+				float xr = hit_x[i];
+				i32 x_lo = (i32)floorf(xl);
+				i32 x_hi = (i32)ceilf(xr);
+				if (x_lo < cx0) x_lo = cx0;
+				if (x_hi > cx1) x_hi = cx1;
+				for (i32 x = x_lo; x < x_hi; x++)
+				{
+					f32 cov = min((f32)(x + 1), xr) - max((f32)x, xl);
+					if (cov <= 0.f) continue;
+					_r_sw_blend_pixel(row + x, fill_rgb, fill_a8, blend_mode, cov);
+				}
+			}
+		}
+	}
 
 	if (stroke_a8 < 1) return;
 
@@ -643,7 +757,7 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 	}
 }
 
-func void
+internal_function void
 _r_sw_rasterize_gizmo(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_BlendMode blend_mode)
 {
 	if (inst->kind == R_GizmoKind_Bezier3)
@@ -710,7 +824,7 @@ _r_sw_rasterize_gizmo(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_
 	}
 }
 
-func void
+internal_function void
 _r_sw_rasterize_spline_to_atlas(u8 *atlas, u32 atlas_w, u32 ax, u32 ay,
                                  u32 glyph_w, u32 glyph_h,
                                  SplineBucket *first,
@@ -724,13 +838,14 @@ _r_sw_rasterize_spline_to_atlas(u8 *atlas, u32 atlas_w, u32 ax, u32 ay,
 	/* Fill pass */
 	for (i32 y = 0; y < (i32)glyph_h; y++)
 	{
-		float x_hits[64];
-		u32 hit_count = 0;
+		float hit_x[256];
+		i32   hit_dir[256];
+		u32   hit_count = 0;
 		float fy = (float)y + 0.5f;
 
 		for (SplineBucket *b = first; b != 0; b = b->next)
 		{
-			for (u32 si = 0; si < b->segment_count && hit_count < 60; si++)
+			for (u32 si = 0; si < b->segment_count && hit_count < 256; si++)
 			{
 				Vec2F32 q0 = b->points[3*si+0];
 				Vec2F32 q1 = b->points[3*si+1];
@@ -746,43 +861,94 @@ _r_sw_rasterize_spline_to_atlas(u8 *atlas, u32 atlas_w, u32 ax, u32 ay,
 				q3.x = (q3.x - origin_x) * scale;
 				q3.y = (q3.y - origin_y) * scale;
 
-				Rng2F32 seg_bb = bezier3_bounds(q0, q1, q2, q3);
-				if (fy < seg_bb.min.y || fy > seg_bb.max.y) continue;
-
-				Vec4F32 bx = mat4x4f_mul_v4f(bernstein, v4f(q0.x, q1.x, q2.x, q3.x));
+				Vec4F32 bx  = mat4x4f_mul_v4f(bernstein, v4f(q0.x, q1.x, q2.x, q3.x));
 				Vec4F32 byv = mat4x4f_mul_v4f(bernstein, v4f(q0.y, q1.y, q2.y, q3.y));
 
-				float roots[3];
-				u32 rc = cubic_roots_01(byv.w, byv.z, byv.y, byv.x - fy, roots);
-				for (u32 ri = 0; ri < rc && hit_count < 64; ri++)
+				float split_t[4];
+				u32   split_count = 0;
+				split_t[split_count++] = 0.f;
+
+				float dqa = 3.f * byv.w;
+				float dqb = 2.f * byv.z;
+				float dqc = byv.y;
+				if (dqa > 1e-9f || dqa < -1e-9f)
 				{
-					float t = roots[ri];
-					if (t >= 1.f - 1e-4f) continue;
-					float t2 = t * t;
-					float t3 = t2 * t;
-					x_hits[hit_count++] = bx.x + bx.y*t + bx.z*t2 + bx.w*t3;
+					float disc = dqb * dqb - 4.f * dqa * dqc;
+					if (disc > 0.f)
+					{
+						float sq    = _r_sw_sqrt(disc);
+						float inv2a = 0.5f / dqa;
+						float te0   = (-dqb - sq) * inv2a;
+						float te1   = (-dqb + sq) * inv2a;
+						if (te0 > te1) { float tmp = te0; te0 = te1; te1 = tmp; }
+						if (te0 > 0.f && te0 < 1.f) split_t[split_count++] = te0;
+						if (te1 > 0.f && te1 < 1.f && te1 > split_t[split_count-1])
+							split_t[split_count++] = te1;
+					}
+				}
+				else if (dqb > 1e-9f || dqb < -1e-9f)
+				{
+					float te0 = -dqc / dqb;
+					if (te0 > 0.f && te0 < 1.f) split_t[split_count++] = te0;
+				}
+				split_t[split_count++] = 1.f;
+
+				for (u32 ai = 0; ai + 1 < split_count && hit_count < 256; ai++)
+				{
+					float ta = split_t[ai];
+					float tb = split_t[ai + 1];
+					float ya = ai == 0 ? q0.y
+					         : byv.x + byv.y*ta + byv.z*ta*ta + byv.w*ta*ta*ta;
+					float yb = ai + 2 == split_count ? q3.y
+					         : byv.x + byv.y*tb + byv.z*tb*tb + byv.w*tb*tb*tb;
+					if (ya == yb) continue;
+
+					float y_lo = ya < yb ? ya : yb;
+					float y_hi = ya < yb ? yb : ya;
+					if (fy < y_lo || fy >= y_hi) continue;
+
+					float lo = ta, hi = tb;
+					for (i32 it = 0; it < 24; it++)
+					{
+						float tm = 0.5f * (lo + hi);
+						float ym = byv.x + byv.y*tm + byv.z*tm*tm + byv.w*tm*tm*tm;
+						if ((ym < fy) == (ya < yb)) lo = tm; else hi = tm;
+					}
+					float tr = 0.5f * (lo + hi);
+
+					hit_x[hit_count]   = bx.x + bx.y*tr + bx.z*tr*tr + bx.w*tr*tr*tr;
+					hit_dir[hit_count] = ya < yb ? 1 : -1;
+					hit_count++;
 				}
 			}
 		}
 
-		/* Sort x_hits */
 		for (u32 i = 1; i < hit_count; i++)
 		{
-			float key = x_hits[i];
+			float key_x = hit_x[i];
+			i32   key_d = hit_dir[i];
 			u32 j = i;
-			while (j > 0 && x_hits[j - 1] > key)
+			while (j > 0 && hit_x[j - 1] > key_x)
 			{
-				x_hits[j] = x_hits[j - 1];
+				hit_x[j]   = hit_x[j - 1];
+				hit_dir[j] = hit_dir[j - 1];
 				j--;
 			}
-			x_hits[j] = key;
+			hit_x[j]   = key_x;
+			hit_dir[j] = key_d;
 		}
 
-		/* Fill pairs */
-		for (u32 i = 0; i + 1 < hit_count; i += 2)
+		i32   winding    = 0;
+		float span_start = 0.f;
+		for (u32 i = 0; i < hit_count; i++)
 		{
-			float xl = x_hits[i];
-			float xr = x_hits[i + 1];
+			i32 prev_winding = winding;
+			winding += hit_dir[i];
+			if (prev_winding == 0 && winding != 0) { span_start = hit_x[i]; continue; }
+			if (prev_winding == 0 || winding != 0) continue;
+
+			float xl = span_start;
+			float xr = hit_x[i];
 			i32 x_lo = (i32)floorf(xl);
 			i32 x_hi = (i32)ceilf(xr);
 			if (x_lo < 0) x_lo = 0;
@@ -790,9 +956,10 @@ _r_sw_rasterize_spline_to_atlas(u8 *atlas, u32 atlas_w, u32 ax, u32 ay,
 			for (i32 x = x_lo; x < x_hi; x++)
 			{
 				f32 cov = min((f32)(x + 1), xr) - max((f32)x, xl);
-				u8 val = (u8)(cov * 127.f + 0.5f);
+				if (cov <= 0.f) continue;
 				u8 *dst = atlas + ((ay + y) * atlas_w + (ax + x)) * 2;
-				if (val > *dst) *dst = val;
+				u32 acc = (u32)*dst + (u32)(cov * 127.f + 0.5f);
+				*dst = (u8)(acc > 127 ? 127 : acc);
 			}
 		}
 	}
@@ -824,7 +991,7 @@ _r_sw_rasterize_spline_to_atlas(u8 *atlas, u32 atlas_w, u32 ax, u32 ay,
 	}
 }
 
-func void
+internal_function void
 _r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip,
                        enum R_BlendMode blend_mode)
 {
@@ -933,7 +1100,7 @@ _r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip,
 	}
 }
 
-func void
+internal_function void
 _r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *p,
                      Rng2F32 clip, enum R_BlendMode blend_mode)
 {
@@ -1019,5 +1186,4 @@ _r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *p,
 }
 
 #ifdef VKDA_WIN
-#include "win32_render.c"
 #endif

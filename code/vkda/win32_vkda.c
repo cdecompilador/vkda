@@ -1,9 +1,4 @@
-struct Worker_Args
-{
-	u32 lane_index;
-};
-
-func DWORD WINAPI
+internal_function DWORD WINAPI
 win32_worker_thread(LPVOID lp_param)
 {
 	Worker_Args *args = (Worker_Args *)lp_param;
@@ -34,7 +29,7 @@ main(void)
 
 	char **argv;
 	usize argc;
-	os_parse_cmdline(&g_win32_arena, &argv, &argc);
+	os_parse_cmdline(g_win32_arena, &argv, &argc);
 
 	g_broadcast_memory = os_mem_reserve(0, max_broadcast_size);
 	os_mem_commit(g_broadcast_memory, max_broadcast_size);
@@ -43,8 +38,8 @@ main(void)
 	g_barrier = os_barrier_alloc(cpu_count);
 	dr_rings_init();
 
-	Worker_Args *worker_args = push_array(&g_win32_arena, Worker_Args, cpu_count);
-	HANDLE *threads = push_array(&g_win32_arena, HANDLE, cpu_count);
+	Worker_Args *worker_args = push_array(g_win32_arena, Worker_Args, cpu_count);
+	HANDLE *threads = push_array(g_win32_arena, HANDLE, cpu_count);
 	for (DWORD i = 0; i < cpu_count; i++)
 	{
 		worker_args[i].lane_index = (u32)i;

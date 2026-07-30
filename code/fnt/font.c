@@ -1,43 +1,8 @@
-/* Font rendering and glyph caching module */
-
-#define FONT_GLYPH_ASCII_START 32
-
-struct FNT_CachedGlyphInfo
-{
-	/* key */
-	u32 codepoint;
-	u32 size_slot;
-	u32 font_id;
-	/* atlas region */
-	RectU16 rect;
-	i16     origin_y;
-	/* free list within bucket */
-	FNT_CachedGlyphInfo *next_free;
-	b32                  occupied;
-};
-
-struct FNT_CachedGlyphInfo_Bucket
-{
-	FNT_CachedGlyphInfo_Bucket *next;
-	FNT_CachedGlyphInfo        *entries;
-	u32                         count;
-	FNT_CachedGlyphInfo        *free_first;
-};
-
-struct FNT_GlyphCache
-{
-	Arena                      *arena;
-	R_Handle                    atlas_tex;
-	u32                         atlas_w;
-	u32                         atlas_h;
-	u32                         shelf_x, shelf_y, shelf_h;
-	u32                         atlas_alloc_lock;
-	FNT_CachedGlyphInfo_Bucket *bucket_first;
-};
+#include "font.h"
 
 global_variable FNT_GlyphCache g_fnt_cache;
 
-func void
+root_function void
 fnt_cache_init(Arena *arena)
 {
 	g_fnt_cache.arena            = arena;
@@ -53,7 +18,7 @@ fnt_cache_init(Arena *arena)
 	g_fnt_cache.bucket_first     = 0;
 }
 
-func FNT_CachedGlyphInfo *
+root_function FNT_CachedGlyphInfo *
 fnt_cache_find(u32 codepoint, u32 size_slot, u32 font_id)
 {
 	for (FNT_CachedGlyphInfo_Bucket *b = g_fnt_cache.bucket_first; b != 0; b = b->next)
@@ -69,20 +34,20 @@ fnt_cache_find(u32 codepoint, u32 size_slot, u32 font_id)
 	return 0;
 }
 
-func void
+root_function void
 fnt_cache_lock(void)
 {
 	while (atomic_add_u32(&g_fnt_cache.atlas_alloc_lock, 1) != 0)
 		_mm_pause();
 }
 
-func void
+root_function void
 fnt_cache_unlock(void)
 {
 	_InterlockedExchange((volatile long*)&g_fnt_cache.atlas_alloc_lock, 0);
 }
 
-func b32
+internal_function b32
 _fnt_atlas_alloc_unlocked(u32 w, u32 h, u32 *out_x, u32 *out_y)
 {
 	FNT_GlyphCache *c = &g_fnt_cache;
@@ -100,7 +65,7 @@ _fnt_atlas_alloc_unlocked(u32 w, u32 h, u32 *out_x, u32 *out_y)
 	return 1;
 }
 
-func b32
+root_function b32
 fnt_atlas_alloc(u32 w, u32 h, u32 *out_x, u32 *out_y)
 {
 	fnt_cache_lock();
@@ -109,7 +74,7 @@ fnt_atlas_alloc(u32 w, u32 h, u32 *out_x, u32 *out_y)
 	return result;
 }
 
-func void
+root_function void
 fnt_cache_push_bucket(FNT_CachedGlyphInfo_Bucket *bucket_first,
                       FNT_CachedGlyphInfo_Bucket *bucket_last)
 {

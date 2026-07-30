@@ -1,61 +1,9 @@
-#define r_hook func
-
-#include "../render/render.c"
-#include "../fnt/font_data.gen.c"
-#include "../fnt/font.c"
-#ifdef VKDA_SW_R
-#include "../render/sw_render.c"
-#endif
-
-#define DR_STACK_MAX 64
-
-struct DR_Bucket
-{
-	DR_Bucket *next_bucket;
-	R_PassList passes;
-	u32 stack_gen;
-	u32 last_cmd_stack_gen;
-	Mat3x3F32 xform_stack[DR_STACK_MAX];
-	u32 xform_stack_count;
-	Rng2F32 clip_stack[DR_STACK_MAX];
-	u32 clip_stack_count;
-	float transparency_stack[DR_STACK_MAX];
-	u32 transparency_stack_count;
-	R_TexSampleKind tex_sample_kind_stack[DR_STACK_MAX];
-	u32 tex_sample_kind_stack_count;
-	enum R_BlendMode blend_mode_stack[DR_STACK_MAX];
-	u32 blend_mode_stack_count;
-};
-
-struct DR_Local_Context
-{
-	DR_Bucket *active_bucket;
-	DR_Bucket *prev_bucket;
-	Mat3x3F32  xform;
-	Rng2F32    clip;
-	float      transparency;
-	R_TexSampleKind tex_sample_kind;
-	R_BlendMode blend_mode;
-	Vec4F32    fill_style;
-	Vec4F32    stroke_style;
-	float      line_width;
-	float      font_size;
-	b32        path_open;
-	Vec2F32    path_cursor;
-};
+#include "draw.h"
 
 global_variable DR_Bucket *g_dr_lane_buckets[64];
 global_variable DR_Local_Context dr_locals[64];
 
-#define dr_local (dr_locals[lane_index()])
-
-#define _dr_scope_loop(start, end) for(int _i_ = ((start), 0); _i_ == 0; (_i_ += 1, (end)))
-#define dr_bucket_scope(arena, bucket_var) _dr_scope_loop((bucket_var = dr_bucket_make(arena), dr_bucket_push(bucket_var)), dr_bucket_pop())
-#define r_frame_scope(frame_var) _dr_scope_loop(r_begin_frame(), (frame_var = r_end_frame()))
-#define dr_transform2d(xform_arg) _dr_scope_loop(dr_push_xform(xform_arg), dr_pop_xform())
-#define dr_clip_rect(rect_arg) _dr_scope_loop(dr_push_clip(rect_arg), dr_pop_clip())
-
-func void
+root_function void
 dr_reset(void)
 {
 	u32 lane = lane_index();
@@ -75,7 +23,7 @@ dr_reset(void)
 	g_dr_lane_buckets[lane] = 0;
 }
 
-func DR_Bucket *
+root_function DR_Bucket *
 dr_bucket_make(Arena *arena)
 {
 	DR_Bucket *bucket = push_struct(arena, DR_Bucket);
@@ -96,26 +44,26 @@ dr_bucket_make(Arena *arena)
 	return bucket;
 }
 
-func void
+root_function void
 dr_bucket_push(DR_Bucket *bucket)
 {
 	dr_local.prev_bucket = dr_local.active_bucket;
 	dr_local.active_bucket = bucket;
 }
 
-func void
+root_function void
 dr_bucket_pop(void)
 {
 	dr_local.active_bucket = dr_local.prev_bucket;
 }
 
-func void
+root_function void
 dr_publish_bucket(DR_Bucket *bucket)
 {
 	g_dr_lane_buckets[lane_index()] = bucket;
 }
 
-func void
+root_function void
 dr_push_xform(Mat3x3F32 xform)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -124,7 +72,7 @@ dr_push_xform(Mat3x3F32 xform)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_pop_xform(void)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -133,7 +81,7 @@ dr_pop_xform(void)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_push_clip(Rng2F32 clip)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -142,7 +90,7 @@ dr_push_clip(Rng2F32 clip)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_pop_clip(void)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -151,7 +99,7 @@ dr_pop_clip(void)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_push_blend_mode(enum R_BlendMode mode)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -160,7 +108,7 @@ dr_push_blend_mode(enum R_BlendMode mode)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_pop_blend_mode(void)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -169,7 +117,7 @@ dr_pop_blend_mode(void)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_push_transparency(float transparency)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -178,7 +126,7 @@ dr_push_transparency(float transparency)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_pop_transparency(void)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -187,7 +135,7 @@ dr_pop_transparency(void)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_push_tex_sample_kind(enum R_TexSampleKind kind)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -196,7 +144,7 @@ dr_push_tex_sample_kind(enum R_TexSampleKind kind)
 	b->stack_gen++;
 }
 
-func void
+root_function void
 dr_pop_tex_sample_kind(void)
 {
 	DR_Bucket *b = dr_local.active_bucket;
@@ -205,7 +153,7 @@ dr_pop_tex_sample_kind(void)
 	b->stack_gen++;
 }
 
-func R_GizmoInst *
+internal_function R_GizmoInst *
 _dr_gizmo_push(Arena *arena)
 {
 	DR_Bucket *bucket = dr_local.active_bucket;
@@ -241,7 +189,7 @@ _dr_gizmo_push(Arena *arena)
 	return inst;
 }
 
-func R_Rect2DInst *
+root_function R_Rect2DInst *
 dr_rect2d(Rng2F32 dst, Vec4F32 color, float corner_radius, float border_thickness)
 {
 	DR_Bucket *bucket = dr_local.active_bucket;
@@ -292,7 +240,7 @@ dr_rect2d(Rng2F32 dst, Vec4F32 color, float corner_radius, float border_thicknes
 	return inst;
 }
 
-func R_Rect2DInst *
+root_function R_Rect2DInst *
 dr_img2d(Rng2F32 dst, Rng2F32 src, R_Handle tex, Vec4F32 tint, float corner_radius)
 {
 	DR_Bucket *bucket = dr_local.active_bucket;
@@ -347,7 +295,7 @@ dr_img2d(Rng2F32 dst, Rng2F32 src, R_Handle tex, Vec4F32 tint, float corner_radi
 	return inst;
 }
 
-func R_GizmoInst *
+root_function R_GizmoInst *
 dr_line2d(Vec2F32 p0, Vec2F32 p1, Vec4F32 color, float thickness)
 {
 	Arena *arena = r_frame_arena();
@@ -360,7 +308,7 @@ dr_line2d(Vec2F32 p0, Vec2F32 p1, Vec4F32 color, float thickness)
 	return inst;
 }
 
-func R_GizmoInst *
+root_function R_GizmoInst *
 dr_bezier2d(Vec2F32 cp0, Vec2F32 cp1, Vec2F32 cp2, Vec2F32 cp3, Vec4F32 color, float thickness)
 {
 	Arena *arena = r_frame_arena();
@@ -380,13 +328,15 @@ dr_bezier2d(Vec2F32 cp0, Vec2F32 cp1, Vec2F32 cp2, Vec2F32 cp3, Vec4F32 color, f
 	return inst;
 }
 
-func R_GizmoInst *
-dr_spline2d(SplineBucket *first, SplineBucket *last, Vec4F32 color, float thickness)
+root_function R_GizmoInst *
+dr_spline2d(SplineBucket *first, SplineBucket *last, Vec4F32 color, Vec4F32 fill_color,
+	float thickness)
 {
 	Arena *arena = r_frame_arena();
 	R_GizmoInst *inst = _dr_gizmo_push(arena);
 	inst->kind         = R_GizmoKind_Spline;
 	inst->color        = color;
+	inst->fill_color   = fill_color;
 	inst->thickness    = thickness;
 	inst->spline_first = first;
 	inst->spline_last  = last;
@@ -412,54 +362,112 @@ dr_spline2d(SplineBucket *first, SplineBucket *last, Vec4F32 color, float thickn
 	return inst;
 }
 
-func void
+root_function void
 dr_begin_path(void)
 {
-	dr_local.path_open = 1;
-	dr_local.path_cursor = v2f(0.f, 0.f);
+	dr_local.path_open         = 1;
+	dr_local.path_cursor       = v2f(0.f, 0.f);
+	dr_local.path_start        = v2f(0.f, 0.f);
+	dr_local.path_bucket_first = 0;
+	dr_local.path_bucket_last  = 0;
 }
 
-func void
+root_function void
 dr_move_to(Vec2F32 p)
 {
+	Arena *arena = r_frame_arena();
+	SplineBucket *bucket = push_struct(arena, SplineBucket);
+	bucket->next             = 0;
+	bucket->prev             = dr_local.path_bucket_last;
+	bucket->points           = push_array(arena, Vec2F32, 3 * 256 + 1);
+	bucket->segment_count    = 0;
+	bucket->segment_capacity = 256;
+	bucket->points[0]        = p;
+
+	if (dr_local.path_bucket_last != 0) dr_local.path_bucket_last->next = bucket;
+	else                                dr_local.path_bucket_first      = bucket;
+	dr_local.path_bucket_last = bucket;
+
 	dr_local.path_cursor = p;
+	dr_local.path_start  = p;
 }
 
-func void
+root_function void
 dr_line_to(Vec2F32 p)
 {
 	dr_line2d(dr_local.path_cursor, p, dr_local.stroke_style, dr_local.line_width);
+	SplineBucket *bucket = dr_local.path_bucket_last;
+	if (bucket != 0 && bucket->segment_count < bucket->segment_capacity)
+	{
+		Vec2F32 p0 = dr_local.path_cursor;
+		u32 base = 3 * bucket->segment_count;
+		bucket->points[base + 1] = v2f(p0.x + (p.x - p0.x) / 3.f,
+		                               p0.y + (p.y - p0.y) / 3.f);
+		bucket->points[base + 2] = v2f(p0.x + 2.f * (p.x - p0.x) / 3.f,
+		                               p0.y + 2.f * (p.y - p0.y) / 3.f);
+		bucket->points[base + 3] = p;
+		bucket->segment_count++;
+	}
 	dr_local.path_cursor = p;
 }
 
-func void
+root_function void
 dr_bezier_to(Vec2F32 cp1, Vec2F32 cp2, Vec2F32 p)
 {
 	dr_bezier2d(dr_local.path_cursor, cp1, cp2, p, dr_local.stroke_style, dr_local.line_width);
+	SplineBucket *bucket = dr_local.path_bucket_last;
+	if (bucket != 0 && bucket->segment_count < bucket->segment_capacity)
+	{
+		u32 base = 3 * bucket->segment_count;
+		bucket->points[base + 1] = cp1;
+		bucket->points[base + 2] = cp2;
+		bucket->points[base + 3] = p;
+		bucket->segment_count++;
+	}
 	dr_local.path_cursor = p;
 }
 
-func void
+root_function void
 dr_close_path(void)
 {
-	dr_line_to(v2f(0.f, 0.f));
+	dr_line_to(dr_local.path_start);
 	dr_local.path_open = 0;
 }
 
-func void
+root_function void
 dr_fill(Vec4F32 color)
 {
-	(void)color;
+	if (dr_local.path_bucket_first == 0) return;
+
+	for (SplineBucket *bucket = dr_local.path_bucket_first; bucket != 0; bucket = bucket->next)
+	{
+		if (bucket->segment_count == 0) continue;
+		u32 last = 3 * bucket->segment_count;
+		if ((bucket->points[last].x == bucket->points[0].x &&
+		     bucket->points[last].y == bucket->points[0].y) ||
+		    bucket->segment_count >= bucket->segment_capacity)
+			continue;
+		Vec2F32 p0 = bucket->points[last];
+		Vec2F32 p1 = bucket->points[0];
+		bucket->points[last + 1] = v2f(p0.x + (p1.x - p0.x) / 3.f,
+		                               p0.y + (p1.y - p0.y) / 3.f);
+		bucket->points[last + 2] = v2f(p0.x + 2.f * (p1.x - p0.x) / 3.f,
+		                               p0.y + 2.f * (p1.y - p0.y) / 3.f);
+		bucket->points[last + 3] = p1;
+		bucket->segment_count++;
+	}
+
+	dr_spline2d(dr_local.path_bucket_first, dr_local.path_bucket_last, v4f_0(), color, 0.f);
 }
 
-func void
+root_function void
 dr_stroke(Vec4F32 color, float thickness)
 {
 	dr_local.stroke_style = color;
 	dr_local.line_width = thickness;
 }
 
-func void
+root_function void
 dr_blur(Rng2F32 dst, Rng2F32 src, R_Handle tex, f32 blur_size)
 {
 	// NOTE(user): Blur pass: sample [tex] at [src] with Gaussian kernel, write to [dst].
@@ -474,7 +482,7 @@ dr_blur(Rng2F32 dst, Rng2F32 src, R_Handle tex, f32 blur_size)
 	bucket->last_cmd_stack_gen   = bucket->stack_gen;
 }
 
-func void
+root_function void
 fnt_draw_glyph(Arena *frame_arena, u32 codepoint, f32 font_size,
 	f32 x, f32 y, Vec4F32 cont_color, Vec4F32 fill_color, f32 *advance)
 {
@@ -495,7 +503,7 @@ fnt_draw_glyph(Arena *frame_arena, u32 codepoint, f32 font_size,
 	inst->bounds            = rng2f(v2f(x, y), v2f(x + g->advance_width * font_size, y + font_size));
 }
 
-func Vec2F32
+root_function Vec2F32
 dr_text2d(Vec2F32 pos, String8 text, float font_size, Vec4F32 fill_color, Vec4F32 stroke_color)
 {
 	Arena *arena = r_frame_arena();
@@ -514,7 +522,7 @@ dr_text2d(Vec2F32 pos, String8 text, float font_size, Vec4F32 fill_color, Vec4F3
 	return cursor;
 }
 
-func R_PassList *
+root_function R_PassList *
 dr_window_submit(R_Handle window)
 {
 	assert(lane_index() == 0);
@@ -532,46 +540,19 @@ dr_window_submit(R_Handle window)
 	return &first->passes;
 }
 
-enum DR_MsgKind
-{
-	DR_MsgKind_Nil,
-	DR_MsgKind_RenderFrame,
-	DR_MsgKind_Quit,
-};
-
-struct DR_Msg
-{
-	DR_MsgKind kind;
-	R_Frame   *frame;
-};
-
-enum DR_EventKind
-{
-	DR_EventKind_Nil,
-	DR_EventKind_FrameRendered,
-};
-
-struct DR_Event
-{
-	DR_EventKind kind;
-	R_Frame     *frame;
-};
-
-#define dr_ring_size kb(64)
-
 global_variable u8 g_dr_main_to_lane_ring_memory[dr_ring_size];
 global_variable u8 g_dr_lane_to_main_ring_memory[dr_ring_size];
 global_variable GuardedRing g_dr_main_to_lane_ring;
 global_variable GuardedRing g_dr_lane_to_main_ring;
 
-func void
+root_function void
 dr_rings_init(void)
 {
 	g_dr_main_to_lane_ring = guarded_ring_make(g_dr_main_to_lane_ring_memory, dr_ring_size);
 	g_dr_lane_to_main_ring = guarded_ring_make(g_dr_lane_to_main_ring_memory, dr_ring_size);
 }
 
-func b32
+root_function b32
 dr_submit_frame(R_Frame *frame)
 {
 	DR_Msg msg = {0};
@@ -580,7 +561,7 @@ dr_submit_frame(R_Frame *frame)
 	return guarded_ring_push_or_wait(&g_dr_main_to_lane_ring, &msg, sizeof(msg), 0);
 }
 
-func void
+root_function void
 dr_submit_quit(void)
 {
 	DR_Msg msg = {0};
@@ -588,7 +569,7 @@ dr_submit_quit(void)
 	guarded_ring_push_or_wait(&g_dr_main_to_lane_ring, &msg, sizeof(msg), 1000);
 }
 
-func b32
+root_function b32
 dr_pop_event(DR_Event *event_out)
 {
 	return guarded_ring_pop_or_wait(&g_dr_lane_to_main_ring, event_out, sizeof(*event_out), 0);
@@ -597,7 +578,7 @@ dr_pop_event(DR_Event *event_out)
 /* NOTE(yago.aispuro): solo el lane 0 toca el ring y reparte el mensaje con lane_sync_ptr; si cada
  * lane leyese por su cuenta el main podría publicar entre la lectura de un lane y la de otro, unos
  * entrarían en r_frame_rasterize y otros no, y sus barreras internas descuadrarían */
-func b32
+root_function b32
 dr_tick(void)
 {
 	DR_Msg msg = {0};

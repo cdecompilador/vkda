@@ -1,9 +1,6 @@
-struct Win32_R_SW_Window
-{
-	HDC hdc;
-};
+#include "win32_render.h"
 
-func R_Handle
+root_function R_Handle
 r_window_equip(Arena *arena)
 {
 	Win32_R_SW_Window *win = push_struct(arena, Win32_R_SW_Window);
@@ -11,7 +8,7 @@ r_window_equip(Arena *arena)
 	win->hdc = GetDC(hwnd);
 
 	for (u32 i = 0; i < R_FRAME_COUNT; i++)
-		r_frame_pool[i].arena = init_big_arena();
+		r_frame_pool[i].arena = arena_alloc(.name = S("r_frame"));
 	for (u32 i = 0; i < R_FRAME_COUNT; i++)
 	{
 		r_frame_pool[i].target.pixels_reserved = mb(64);
@@ -23,7 +20,7 @@ r_window_equip(Arena *arena)
 	return h;
 }
 
-func void
+root_function void
 r_window_unequip(R_Handle window)
 {
 	(void)window;
@@ -31,7 +28,7 @@ r_window_unequip(R_Handle window)
 		os_mem_release(r_frame_pool[i].target.pixels, r_frame_pool[i].target.pixels_reserved);
 }
 
-func void
+root_function void
 r_window_resize_target(R_Handle window, R_Frame *frame)
 {
 	(void)window;
@@ -57,7 +54,7 @@ r_window_resize_target(R_Handle window, R_Frame *frame)
 	target->height = height;
 }
 
-func void
+internal_function void
 _r_sw_blit(Win32_R_SW_Window *win, R_SW_Window *target)
 {
 	BITMAPINFO bmi = {0};
@@ -73,7 +70,7 @@ _r_sw_blit(Win32_R_SW_Window *win, R_SW_Window *target)
 		target->pixels, &bmi, DIB_RGB_COLORS, SRCCOPY);
 }
 
-func void
+root_function void
 r_frame_rasterize(R_Frame *frame)
 {
 	R_SW_Window *target = &frame->target;
@@ -280,7 +277,7 @@ r_frame_rasterize(R_Frame *frame)
 	lane_sync();
 }
 
-func void
+root_function void
 r_window_present_frame(R_Handle window, R_Frame *frame)
 {
 	Win32_R_SW_Window *win = (Win32_R_SW_Window *)(usize)window.v;

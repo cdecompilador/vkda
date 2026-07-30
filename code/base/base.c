@@ -1,264 +1,47 @@
-#include <stdint.h>
-#ifndef UNIT_TEST
-#include <intrin.h>
-#endif
+#include "base.h"
+#include "../os/os.h"
 
-/* Base types needed by xxHash and rest of codebase */
-typedef uint8_t  u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int8_t   i8;
-typedef int16_t  i16;
-typedef int32_t  i32;
-typedef int64_t  i64;
-typedef size_t   usize;
-typedef float    f32;
-typedef double   f64;
-typedef u32      b32;
+root_function usize
+align_forward_usize(usize value, usize alignment)
+{
+    return (value + alignment - 1) & ~(alignment - 1);
+}
 
-#define XXH_INLINE_ALL
-#include "../../third_party/xxHash/xxhash.h"
+root_function void *
+align_forward_ptr(void *raw_ptr, usize alignment)
+{
+	return (void *)align_forward_usize((usize)raw_ptr, alignment);
+}
 
-#define func static
-#define internal static
-#define global_variable static
-#ifdef UNIT_TEST
-#define local_variable static
-#else
-#define local_variable _Thread_local static
-#endif
-
+root_function void
+mem_clear(void *dst, usize size)
+{
 #ifdef DEBUG
-	#define assert(x) if(!(x)) { __debugbreak(); }
+	__builtin_memset(dst, magic_debug_byte, size);
 #else
-	#define assert(x)
+	__builtin_memset(dst, 0, size);
 #endif
-
-#define kb(value) ((value) * 1024)
-#define mb(value) (kb(value) * 1024)
-#define gb(value) (mb(value) * 1024)
-
-/* NOTE(cdecompilador): I pick this number since its unlikely to be used by anything and
- * easy to see in the debugger */
-#define magic_debug_byte 0xCD
-
-#define carray_size(array) (sizeof(array) / sizeof((array)[0]))
-/* NOTE(cdecompilador): Usually standard libraries define them even though its not standard */
-#ifndef min
-	#define min(a, b) ((a) < (b) ? (a) : (b))
-#endif
-#ifndef max
-	#define max(a, b) ((a) > (b) ? (a) : (b))
-#endif
-
-
-struct Xorshift32 { u32 state; };
-
-func u32
-xorshift32_next(Xorshift32 *rng)
-{
-	u32 x = rng->state;
-	x ^= x << 13;
-	x ^= x >> 17;
-	x ^= x << 5;
-	rng->state = x;
-	return x;
 }
 
-func f32
-xorshift32_f32(Xorshift32 *rng)
+root_function void
+mem_zero(void *dst, usize size)
 {
-	return (f32)(xorshift32_next(rng) & 0xFFFFFF) / (f32)0x1000000;
+	__builtin_memset(dst, 0, size);
 }
 
-func f32
-xorshift32_range(Xorshift32 *rng, f32 lo, f32 hi)
-{
-	return lo + xorshift32_f32(rng) * (hi - lo);
-}
-
-/* NOTE(cdecompilador): For arenas that can hold very heterogeneous data its a good pick since
- * it allows for SSE optimizations */
-#define default_alignment 16
-
-/* TODO(cdecompilador): Get this from the operating system since its not guaranteed, note
- * that this variable may only be defined once per unity build */
-global_variable usize g_page_size = 4096;
-
-func usize align_forward_usize(usize value, usize alignment);
-func void * align_forward_ptr(void *raw_ptr, usize alignment);
-
-struct Arena
-{
-    usize  reserved;
-    usize  committed;
-    usize  used;
-    u8    *base_address;
-#ifdef DEBUG
-	/* NOTE(cdecompilador): (u32)-1 = no lane affinity, otherwise only this lane may push */
-    u32    debug_owner_lane;
-#endif
-};
-
-func void *_arena_push(Arena *arena, usize size, usize alignment, b32 clear_to_zero);
-
-#define push_struct(arena, type)       ((type *)_arena_push(arena, sizeof(type), default_alignment, 1))
-#define push_array(arena, type, count) ((type *)_arena_push(arena, (count) * sizeof(type), _Alignof(type), 1))
-
-func void arena_clear(Arena *arena);
-
-
-struct String8
-{
-	u8 *str;
-	usize size;
-};
-
-struct String16
-{
-	u16 *str;
-	usize size;
-};
-
-func String8 _push_stringf(Arena *arena, char *fmt, ...);
-#define push_stringf(arena, fmt, ...) _push_stringf(arena, fmt, ##__VA_ARGS__)
-
-/* NOTE(cdecompilador): annoying that i have to do this */
-struct OS_Barrier
-{
-	u64 value;
-};
-
-struct OS_File
-{
-	u64 value;
-};
-
-struct OS_Mutex
-{
-	u64 value;
-};
-
-struct OS_CondVar
-{
-	u64 value;
-};
-
-/* Thread scoped operations  */
-
-struct Temp_Arena
-{
-    Arena *arena;
-    usize saved_used;
-};
-
-#define scratch_arena_count 4
-#define scratch_arena_size mb(4)
-#define max_broadcast_size kb(16)
-func Temp_Arena temp_arena_get(Arena *arena);
-func void temp_arena_release(Temp_Arena ta);
-func void tc_initialize(u32 lane_index);
-func Arena * tc_get_scratch_arena(void);
-func void tc_release_scratch_arena(Arena *);
-func void tc_lane_barrier_wait(void *broadcast_ptr, u64 broadcast_size, u64 broadcast_src_lane_index);
-
-/* Atomic operations */
-#define atomic_add_i64(ptr, val) _InterlockedExchangeAdd64((volatile i64*)(ptr), (val))
-#define atomic_cas_ptr(ptr, expected, desired) \
-    _InterlockedCompareExchangePointer((void *volatile *)(ptr), (desired), (expected))
-#define atomic_add_u32(ptr, val) _InterlockedExchangeAdd((volatile long*)(ptr), (val))
-
-func void lane_range(usize work_values_count, usize *range_start, usize *range_end);
-
-#define stack_push_n(first, node, next) \
-    ((node)->next = (first), (first) = (node))
-#define stack_pop_n(first, next) \
-    ((first) = (first)->next)
-#define stack_push(first, node) stack_push_n(first, node, next)
-#define stack_pop(first)         stack_pop_n(first, next)
-#define queue_push_n(first, last, node, next) ((first) == 0 ? \
-    ((first) = (last) = (node), (node)->next = 0) :           \
-    ((last)->next = (node), (last) = (node), (node)->next = 0))
-
-#define queue_pop_n(first, last, next) ((first) == (last) ? \
-    (first) = (last) = 0 :    \
-    ((first) = (first)->next))
-
-#define queue_push(first, last, node) queue_push_n(first, last, node, next)
-#define queue_pop(first, last)          queue_pop_n(first, last, next)
-
-#define _check_nil(nil, p) ((p) == 0 || (p) == nil)
-#define _set_nil(nil, p)   ((p) = nil)
-
-#define ll_insert_npz(nil,f,l,p,n,next,prev) (_check_nil(nil,f) ? \
-    ((f) = (l) = (n), _set_nil(nil,(n)->next), _set_nil(nil,(n)->prev)) : \
-    _check_nil(nil,p) ? \
-    ((n)->next = (f), (f)->prev = (n), (f) = (n), _set_nil(nil,(n)->prev)) : \
-    ((p)==(l)) ? \
-    ((l)->next = (n), (n)->prev = (l), (l) = (n), _set_nil(nil,(n)->next)) : \
-    (((!_check_nil(nil,p) && _check_nil(nil,(p)->next)) ? (0) : ((p)->next->prev = (n))), \
-     ((n)->next = (p)->next), ((p)->next = (n)), ((n)->prev = (p))))
-
-#define ll_push_back_npz(nil,f,l,n,next,prev)   ll_insert_npz(nil,f,l,l,n,next,prev)
-#define ll_push_front_npz(nil,f,l,n,next,prev)   ll_insert_npz(nil,l,f,f,n,prev,next)
-#define ll_remove_npz(nil,f,l,n,next,prev) (((n) == (f) ? (f) = (n)->next : (0)), \
-    ((n) == (l) ? (l) = (l)->prev : (0)), \
-    (_check_nil(nil,(n)->prev) ? (0) : ((n)->prev->next = (n)->next)), \
-    (_check_nil(nil,(n)->next) ? (0) : ((n)->next->prev = (n)->prev)))
-
-#define ll_insert_np(f,l,p,n,next,prev)      ll_insert_npz(0,f,l,p,n,next,prev)
-#define ll_push_back_np(f,l,n,next,prev)     ll_push_back_npz(0,f,l,n,next,prev)
-#define ll_push_front_np(f,l,n,next,prev)    ll_push_front_npz(0,f,l,n,next,prev)
-#define ll_remove_np(f,l,n,next,prev)        ll_remove_npz(0,f,l,n,next,prev)
-
-#define ll_insert(f,l,p,n)      ll_insert_npz(0,f,l,p,n,next,prev)
-#define ll_push_back(f,l,n)     ll_push_back_npz(0,f,l,n,next,prev)
-#define ll_push_front(f,l,n)    ll_push_front_npz(0,f,l,n,next,prev)
-#define ll_remove(f,l,n)        ll_remove_npz(0,f,l,n,next,prev)
-
-#define big_arena_default_reserve mb(16)
-
-/* NOTE(cdecompilador): Declared early so _arena_push can reference it for the
- * debug lane-affinity check. Defined properly in the thread-local section below. */
-local_variable u32 l_lane_index = !0;
-
-#ifdef DEBUG
-void *g_big_arena_base_address = (void*)0x10000000000;
-#else
-void *g_big_arena_base_address = (void*)0; /* The os interprets this as random */
-#endif
-
-func void
-mem_clear(void *src, usize size)
-{
-	assert(src != 0 && size != 0);
-	for (u8 *ptr = (u8 *)src; ptr < (u8*)src + size; ptr++)
-	{
-#ifdef DEBUG
-		*ptr = magic_debug_byte;
-#else
-		*ptr = 0;
-#endif
-	}
-}
-
-func void
-mem_zero(void *src, usize size)
-{
-	assert(src != 0 && size != 0);
-	for (u8 *ptr = (u8 *)src; ptr < (u8*)src + size; ptr++)
-		*ptr = 0;
-}
-
-func void
+root_function void
 mem_copy(void *dst, void *src, usize size)
 {
-	for (usize i = 0; i < size; i++)
-		((u8 *)dst)[i] = ((u8 *)src)[i];
+	__builtin_memcpy(dst, src, size);
 }
 
-func b32
+root_function void
+mem_move(void *dst, void *src, usize size)
+{
+	__builtin_memmove(dst, src, size);
+}
+
+root_function b32
 mem_match(void *_a, void *_b, usize len)
 {
 	u8 *a = (u8 *)_a;
@@ -272,142 +55,233 @@ mem_match(void *_a, void *_b, usize len)
 	return 1;
 }
 
-func usize
-align_forward_usize(usize value, usize alignment)
+root_function u32
+xorshift32_next(Xorshift32 *rng)
 {
-    return (value + alignment - 1) & ~(alignment - 1);
+	u32 x = rng->state;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	rng->state = x;
+	return x;
 }
 
-func void *
-align_forward_ptr(void *raw_ptr, usize alignment)
+root_function f32
+xorshift32_f32(Xorshift32 *rng)
 {
-	return (void *)align_forward_usize((usize)raw_ptr, alignment);
+	return (f32)(xorshift32_next(rng) & 0xFFFFFF) / (f32)0x1000000;
 }
 
-func Arena
-init_big_arena()
+root_function f32
+xorshift32_range(Xorshift32 *rng, f32 lo, f32 hi)
 {
-	Arena result = {0};
+	return lo + xorshift32_f32(rng) * (hi - lo);
+}
 
-	/* NOTE(cdecompilador): Reserve the big chunk of memory and commit the first page */
-	u8 *base = (u8 *)os_mem_reserve(g_big_arena_base_address, big_arena_default_reserve);
+/* Arenas */
 
-	os_mem_commit(base, g_page_size);
-	result.base_address = base;
-	result.reserved		= big_arena_default_reserve;
-	result.committed    = g_page_size;
-
-	/* NOTE(cdecompilador): If in debug mode and we have a fixed base address we increment it
-	 * such that the next large arena doen't try to use it */
-#ifdef DEBUG
-	mem_clear(result.base_address, g_page_size);
-	result.debug_owner_lane = (u32)-1;
-	if (g_big_arena_base_address != 0) g_big_arena_base_address += big_arena_default_reserve;
+#if defined(DEBUG) && !defined(ASAN_ENABLED)
+/* NOTE(cdecompilador): direcciones deterministas entre ejecuciones para que los punteros del
+ * debugger sean reproducibles, bajo asan se desactiva porque choca con las reservas del runtime */
+global_variable u64 g_debug_arena_base_address = 0x10000000000;
 #endif
 
-	return result;
+root_function Arena *
+_arena_alloc(ArenaParams *params)
+{
+	usize reserve_size = align_forward_usize(params->reserve_size, g_page_size);
+	usize commit_size  = align_forward_usize(params->commit_size, g_page_size);
+	if (commit_size > reserve_size) commit_size = reserve_size;
+	if (commit_size < arena_header_size)
+		commit_size = align_forward_usize(arena_header_size, g_page_size);
+
+	void *base_address = params->optional_backing_buffer;
+	if (base_address == 0)
+	{
+		void *fixed_base_address = params->fixed_base_address;
+#if defined(DEBUG) && !defined(ASAN_ENABLED)
+		if (fixed_base_address == 0)
+		{
+			usize bump = align_forward_usize(reserve_size, kb(64));
+			fixed_base_address = (void *)(usize)atomic_add_i64(&g_debug_arena_base_address,
+			                                                   (i64)bump);
+		}
+#endif
+		base_address = os_mem_reserve(fixed_base_address, reserve_size);
+		if (base_address == 0 && fixed_base_address != 0)
+			base_address = os_mem_reserve(0, reserve_size);
+		assert_always(base_address != 0);
+		assert_always(os_mem_commit(base_address, commit_size));
+	}
+
+	Arena *arena = (Arena *)base_address;
+	arena->prev         = 0;
+	arena->tail         = arena;
+	arena->flags        = params->flags;
+	arena->reserve_size = reserve_size;
+	arena->commit_size  = commit_size;
+	arena->reserved     = reserve_size;
+	arena->committed    = commit_size;
+	arena->base_address = (u8 *)base_address;
+	arena->used         = arena_header_size;
+	arena->name         = params->name;
+#ifdef DEBUG
+	arena->debug_owner_lane = (u32)-1;
+	mem_clear(arena->base_address + arena_header_size, commit_size - arena_header_size);
+#endif
+	asan_poison_memory_region(arena->base_address + arena_header_size,
+	                          commit_size - arena_header_size);
+
+	return arena;
 }
 
-func void *
+root_function void *
 _arena_push(Arena *arena, usize size, usize alignment, b32 clear_to_zero)
 {
 #ifdef DEBUG
 	if (arena->debug_owner_lane != (u32)-1 && arena->debug_owner_lane != l_lane_index)
 	{
-		Arena *scratch_arena = tc_get_scratch_arena();
-		String8 msg = _push_stringf(scratch_arena, "Lane affinity violation: arena owned by lane %u32 but pushed from lane %u32\n", arena->debug_owner_lane, l_lane_index);
-		os_con_write(msg);
-		__debugbreak();
+		os_con_write(S("Lane affinity violation on arena "));
+		os_con_write(arena->name);
+		os_con_write(S("\n"));
+		break_debugger();
 	}
 #endif
 
-	b32 is_big_arena = arena->reserved != arena->committed;
+	Arena *current      = arena->tail;
+	usize  aligned_used = align_forward_usize(current->used, alignment);
+	usize  next_used    = aligned_used + size;
 
-    usize aligned_used = align_forward_usize(arena->used, alignment);
-    assert(aligned_used + size <= arena->reserved);
-
-	if (is_big_arena)
+	if (next_used > current->reserved)
 	{
-		/* Commitear más páginas si hace falta */
-    	if (aligned_used + size > arena->committed)
-    	{
-    	    usize needed  = (aligned_used + size) - arena->committed;
-    	    usize aligned_commit = align_forward_usize(needed, g_page_size);
-    	    os_mem_commit(arena->base_address + arena->committed, aligned_commit);
-#ifdef DEBUG
-			mem_clear(arena->base_address + arena->committed, aligned_commit);
-#endif
-    	    arena->committed += aligned_commit;
-    	}
-	}
-	else
-	{
-		if (aligned_used + size > arena->committed)
+		if (current->flags & ArenaFlag_NoChain)
 		{
-			/* TODO(cdecompilador): incluir más información */
-			os_con_write(S("Arena overflow\n"));
-#ifdef DEBUG
-			__debugbreak();
-#else
+			os_con_write(S("Arena overflow on "));
+			os_con_write(arena->name);
+			os_con_write(S("\n"));
+			break_debugger();
 			os_exit(1);
-#endif
 		}
+
+		usize reserve_size = current->reserve_size;
+		usize commit_size  = current->commit_size;
+		if (size + alignment + arena_header_size > reserve_size)
+		{
+			reserve_size = align_forward_usize(size + alignment + arena_header_size, g_page_size);
+			commit_size  = reserve_size;
+		}
+		Arena *new_block = arena_alloc(.reserve_size = reserve_size,
+		                               .commit_size  = commit_size,
+		                               .flags        = current->flags,
+		                               .name         = current->name);
+		new_block->prev = current;
+#ifdef DEBUG
+		new_block->debug_owner_lane = arena->debug_owner_lane;
+#endif
+		arena->tail = new_block;
+
+		current      = new_block;
+		aligned_used = align_forward_usize(current->used, alignment);
+		next_used    = aligned_used + size;
 	}
 
-    void *result  = arena->base_address + aligned_used;
-    arena->used   = aligned_used + size;
+	if (next_used > current->committed)
+	{
+		usize needed         = next_used - current->committed;
+		usize aligned_commit = align_forward_usize(needed, current->commit_size);
+		if (current->committed + aligned_commit > current->reserved)
+			aligned_commit = current->reserved - current->committed;
 
-    if (clear_to_zero)
-    {
-        mem_zero(result, size);
-    }
+		u8 *commit_ptr = current->base_address + current->committed;
+		assert_always(os_mem_commit(commit_ptr, aligned_commit));
+#ifdef DEBUG
+		mem_clear(commit_ptr, aligned_commit);
+#endif
+		asan_poison_memory_region(commit_ptr, aligned_commit);
+		current->committed += aligned_commit;
+	}
 
-    return result;
+	void *result = current->base_address + aligned_used;
+	current->used = next_used;
+
+	asan_unpoison_memory_region(result, size);
+	if (clear_to_zero)
+		mem_zero(result, size);
+
+	return result;
 }
 
-func void
+root_function void
 arena_clear(Arena *arena)
 {
-    arena->used = 0;
+	for (Arena *block = arena->tail; block != arena; )
+	{
+		Arena *prev = block->prev;
+		os_mem_release(block->base_address, block->reserved);
+		block = prev;
+	}
+	arena->tail = arena;
+
+	u8 *used_ptr = arena->base_address + arena_header_size;
+	/* NOTE(yago.aispuro): hay que desenvenenar antes de rellenar porque el hueco de alineacion
+	 * entre pushes se queda envenenado, asi que [header, used) no es todo memoria viva */
+#ifdef DEBUG
+	asan_unpoison_memory_region(used_ptr, arena->used - arena_header_size);
+	mem_clear(used_ptr, arena->used - arena_header_size);
+#endif
+	asan_poison_memory_region(used_ptr, arena->committed - arena_header_size);
+	arena->used = arena_header_size;
 }
 
-func Temp_Arena
+root_function void
+arena_release(Arena *arena)
+{
+	for (Arena *block = arena->tail; block != 0; )
+	{
+		Arena *prev = block->prev;
+		os_mem_release(block->base_address, block->reserved);
+		block = prev;
+	}
+}
+
+root_function Temp_Arena
 temp_arena_get(Arena *arena)
 {
-    Temp_Arena ta;
-    ta.arena      = arena;
-    ta.saved_used = arena->used;
-    return ta;
+	Temp_Arena ta;
+	ta.arena      = arena;
+	ta.saved_tail = arena->tail;
+	ta.saved_used = arena->tail->used;
+	return ta;
 }
 
-func void
+root_function void
 temp_arena_release(Temp_Arena ta)
 {
+	for (Arena *block = ta.arena->tail; block != ta.saved_tail; )
+	{
+		Arena *prev = block->prev;
+		os_mem_release(block->base_address, block->reserved);
+		block = prev;
+	}
+	ta.arena->tail = ta.saved_tail;
+
+	Arena *tail = ta.saved_tail;
+	if (tail->used > ta.saved_used)
+	{
+		usize size = tail->used - ta.saved_used;
+		u8   *ptr  = tail->base_address + ta.saved_used;
 #ifdef DEBUG
-	if (ta.arena->used > ta.saved_used)
-		mem_clear(ta.arena->base_address + ta.saved_used, ta.arena->used - ta.saved_used);
+		asan_unpoison_memory_region(ptr, size);
+		mem_clear(ptr, size);
 #endif
-    ta.arena->used = ta.saved_used;
+		asan_poison_memory_region(ptr, size);
+	}
+	tail->used = ta.saved_used;
 }
 
 /* Ring buffers */
 
-struct Ring
-{
-	u8   *base_address;
-	usize size;
-	usize write_pos;
-	usize read_pos;
-};
-
-struct GuardedRing
-{
-	Ring       ring;
-	OS_Mutex   mutex;
-	OS_CondVar cond_var;
-};
-
-func usize
+root_function usize
 wrapped_write(u8 *ring_base_address, usize ring_size, usize ring_pos,
               void *src_data, usize src_data_size)
 {
@@ -422,7 +296,7 @@ wrapped_write(u8 *ring_base_address, usize ring_size, usize ring_pos,
 	return src_data_size;
 }
 
-func usize
+root_function usize
 wrapped_read(u8 *ring_base_address, usize ring_size, usize ring_pos,
              void *dst_data, usize read_size)
 {
@@ -437,7 +311,7 @@ wrapped_read(u8 *ring_base_address, usize ring_size, usize ring_pos,
 	return read_size;
 }
 
-func GuardedRing
+root_function GuardedRing
 guarded_ring_make(u8 *base_address, usize size)
 {
 	GuardedRing result = {0};
@@ -449,7 +323,7 @@ guarded_ring_make(u8 *base_address, usize size)
 }
 
 /* NOTE(yago.aispuro): timeout_ms == 0 es el camino no bloqueante, no toca la condition variable */
-func b32
+root_function b32
 guarded_ring_push_or_wait(GuardedRing *guarded_ring, void *message, usize message_size,
                           u32 timeout_ms)
 {
@@ -484,7 +358,7 @@ guarded_ring_push_or_wait(GuardedRing *guarded_ring, void *message, usize messag
 	return pushed;
 }
 
-func b32
+root_function b32
 guarded_ring_pop_or_wait(GuardedRing *guarded_ring, void *message_out, usize message_out_size,
                          u32 timeout_ms)
 {
@@ -522,30 +396,17 @@ guarded_ring_pop_or_wait(GuardedRing *guarded_ring, void *message_out, usize mes
 	return popped;
 }
 
+/* Thread-local scratch arena */
 
-/* Thread-local scratch arena system */
-#define scratch_arena_count 4
-#define scratch_arena_size mb(4)
-#define max_broadcast_size kb(16)
-
-local_variable Arena _l_scratch_arenas[scratch_arena_count];
+local_variable Arena *_l_scratch_arenas[scratch_arena_count];
 local_variable b32 _l_in_use_arenas[scratch_arena_count];
-/* NOTE(cdecompilador): l_lane_index declared at top of file for early use in _arena_push */
+/* NOTE(cdecompilador): l_lane_index declarado en base.h por su uso en _arena_push */
 global_variable void *g_broadcast_memory;
 global_variable OS_Barrier g_barrier;
 global_variable u32 g_lane_count;
 
-#define get_scratch()			 temp_arena_get(tc_get_scratch_arena())
-#define release_scratch(scratch) do { temp_arena_release(scratch); tc_release_scratch_arena(scratch.arena); } while (0)
-
-#define lane_index() l_lane_index
-#define lane_sync() tc_lane_barrier_wait(0, 0, 0)
-#define lane_count() g_lane_count
-#define lane_sync_u64(ptr, src_lane_index) tc_lane_barrier_wait((ptr), sizeof(u64), (src_lane_index))
-#define lane_sync_ptr(ptr, src_lane_index) tc_lane_barrier_wait((ptr), sizeof(*(ptr)), (src_lane_index))
-
-/* NOTE(cdecompilador): useful function to distribute splitable loads of work between lanes */
-func void lane_range(usize work_values_count, usize *range_start, usize *range_end)
+root_function void
+lane_range(usize work_values_count, usize *range_start, usize *range_end)
 {
 	usize values_per_lane = work_values_count / lane_count();
 	usize leftover_values_count = work_values_count % lane_count();
@@ -558,61 +419,59 @@ func void lane_range(usize work_values_count, usize *range_start, usize *range_e
 	*range_end = lane_last_value_index;
 }
 
-func void
+root_function void
 tc_initialize(u32 lane_index)
 {
     /* NOTE(cdecompilador): Allocate first arena and broadcast memory on it, the rest
 	 * will be lazy initialized */
-    Arena bootstrap = {0};
-	bootstrap.committed = scratch_arena_size;
-	bootstrap.reserved  = scratch_arena_size;
-	bootstrap.base_address = os_mem_reserve(0, scratch_arena_size);
-	os_mem_commit(bootstrap.base_address, scratch_arena_size);
-    _l_scratch_arenas[0] = bootstrap;
-
 	l_lane_index = lane_index;
+
+	/* NOTE(yago.aispuro): las scratch son NoChain porque vpush_stringf y sb_build hacen
+	 * aritmetica sobre un unico bloque, si encadenasen los punteros de salida serian basura */
+	_l_scratch_arenas[0] = arena_alloc(.reserve_size = scratch_arena_size,
+	                                   .commit_size  = scratch_arena_size,
+	                                   .flags        = ArenaFlag_NoChain,
+	                                   .name         = S("scratch"));
 }
 
-func Arena *
-tc_get_scratch_arena()
+root_function Arena *
+tc_get_scratch_arena(void)
 {
 	for (i32 arena_index = 0; arena_index < scratch_arena_count; arena_index++)
 	{
 		if (!_l_in_use_arenas[arena_index]) {
-			if (_l_scratch_arenas[arena_index].base_address == 0)
+			if (_l_scratch_arenas[arena_index] == 0)
 			{
-				Arena arena = {0};
-				arena.committed = scratch_arena_size;
-				arena.reserved  = scratch_arena_size;
-				arena.base_address = os_mem_reserve(0, scratch_arena_size);
-				os_mem_commit(arena.base_address, scratch_arena_size);
-				_l_scratch_arenas[arena_index] = arena;
+				_l_scratch_arenas[arena_index] = arena_alloc(.reserve_size = scratch_arena_size,
+				                                             .commit_size  = scratch_arena_size,
+				                                             .flags        = ArenaFlag_NoChain,
+				                                             .name         = S("scratch"));
 			}
 
 			_l_in_use_arenas[arena_index] = 1;
 #ifdef DEBUG
-			_l_scratch_arenas[arena_index].debug_owner_lane = l_lane_index;
+			_l_scratch_arenas[arena_index]->debug_owner_lane = l_lane_index;
 #endif
-			return &_l_scratch_arenas[arena_index];
+			return _l_scratch_arenas[arena_index];
 		}
 	}
 
 #ifdef DEBUG
 	/* TODO(cdecompilador): Include the thread name and more information */
 	os_con_write(S("Limit of scratch arenas reached\n"));
-	__debugbreak();
+	break_debugger();
 #endif
 
-	return &_l_scratch_arenas[0];
+	return _l_scratch_arenas[0];
 }
 
-func void
+root_function void
 tc_release_scratch_arena(Arena *scratch)
 {
 	b32 found = 0;
 	for (i32 arena_index = 0; arena_index < scratch_arena_count; arena_index++)
 	{
-		if (&_l_scratch_arenas[arena_index] == scratch) {
+		if (_l_scratch_arenas[arena_index] == scratch) {
 			_l_in_use_arenas[arena_index] = 0;
 			found = 1;
 			break;
@@ -623,17 +482,17 @@ tc_release_scratch_arena(Arena *scratch)
 	if (!found) {
 		/* TODO(cdecompilador): Include the thread name and more information */
 		os_con_write(S("Tried to release an already released scratch\n"));
-		__debugbreak();
+		break_debugger();
 	}
 #else
 	(void)found;
 #endif
 }
 
-func void
+root_function void
 tc_lane_barrier_wait(void *broadcast_ptr, u64 broadcast_size, u64 broadcast_src_lane_index)
 {
-	assert(broadcast_size <= max_broadcast_size);
+	assert_always(broadcast_size <= max_broadcast_size);
 
 	/* NOTE(cdecompilador): If THIS THREAD is doing the broadcast we copy -> g_broadcast */
 	if (broadcast_ptr != 0 && l_lane_index == broadcast_src_lane_index)
@@ -652,7 +511,7 @@ tc_lane_barrier_wait(void *broadcast_ptr, u64 broadcast_size, u64 broadcast_src_
 	os_barrier_wait(g_barrier);
 }
 
-func String8
+root_function String8
 S(char *c_str)
 {
 	String8 result;
@@ -668,7 +527,7 @@ S(char *c_str)
 	return result;
 }
 
-func void
+root_function void
 string8_codepoint(u8 *chr, u32 *codepoint_out, u32 *byte_count_out)
 {
 	u8 b = *chr;
@@ -682,7 +541,7 @@ string8_codepoint(u8 *chr, u32 *codepoint_out, u32 *byte_count_out)
 		*codepoint_out = (*codepoint_out << 6) | (chr[i] & 0x3F);
 }
 
-func String16
+root_function String16
 string8_to_string16(Arena *arena, String8 src)
 {
 	usize u16_count = 0;
@@ -723,14 +582,16 @@ string8_to_string16(Arena *arena, String8 src)
 	return result;
 }
 
-/* TODO(yago.aispuro): Try to not depend on C standard libarary until i check it doesn't bloat 
- * inlcuding the header for this */
-typedef __builtin_va_list _va_list;
-#define _va_start(v, l) __builtin_va_start(v, l)
-#define _va_end(v)      __builtin_va_end(v)
-#define _va_arg(v, T)   __builtin_va_arg(v, T)
+root_function char *
+string8_to_cstring(Arena *arena, String8 src)
+{
+	u8 *dst = push_array(arena, u8, src.size + 1);
+	mem_copy(dst, src.str, src.size);
 
-func b32
+	return (char *)dst;
+}
+
+internal_function b32
 _fmt_match(char **p, char *kw)
 {
 	char *a = *p, *b = kw;
@@ -739,7 +600,24 @@ _fmt_match(char **p, char *kw)
 	return 0;
 }
 
-func void
+internal_function u32
+_fmt_parse_precision(char **p, u32 def)
+{
+	char *q = *p;
+	u32 n = def;
+	if (q[0] == '.' && q[1] >= '0' && q[1] <= '9')
+	{
+		q++;
+		n = 0;
+		while (*q >= '0' && *q <= '9') { n = n * 10 + (u32)(*q - '0'); q++; }
+		if (n > 17) n = 17;
+		*p = q;
+	}
+
+	return n;
+}
+
+internal_function void
 _push_str_u64(Arena *arena, u64 val)
 {
 	if (val == 0) { push_array(arena, u8, 1)[0] = '0'; return; }
@@ -749,14 +627,14 @@ _push_str_u64(Arena *arena, u64 val)
 	for (u32 i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
 }
 
-func void
+internal_function void
 _push_str_i64(Arena *arena, i64 val)
 {
 	if (val < 0) { push_array(arena, u8, 1)[0] = '-'; _push_str_u64(arena, (u64)-val); }
 	else _push_str_u64(arena, (u64)val);
 }
 
-func void
+internal_function void
 _push_str_codepoint(Arena *arena, u32 cp)
 {
 	if      (cp < 0x80)    { push_array(arena, u8, 1)[0] = (u8)cp; }
@@ -765,25 +643,71 @@ _push_str_codepoint(Arena *arena, u32 cp)
 	else                   { u8 *b = push_array(arena, u8, 4); b[0]=(u8)(0xF0|(cp>>18)); b[1]=(u8)(0x80|((cp>>12)&0x3F)); b[2]=(u8)(0x80|((cp>>6)&0x3F)); b[3]=(u8)(0x80|(cp&0x3F)); }
 }
 
-func String8
+internal_function String8
 _push_string(Arena *arena, char *str)
 {
 	usize len = 0;
 	for (char *p = str; *p; p++) len++;
 	u8 *out = push_array(arena, u8, len);
 	for (usize i = 0; i < len; i++) out[i] = (u8)str[i];
-	return (struct String8){out, len};
+	return (String8){out, len};
 }
 
-func String8
-push_stringf(Arena *arena, char *fmt, ...)
+internal_function void
+_push_str_f64(Arena *arena, f64 value, u32 precision)
+{
+	if (value != value)
+	{
+		_push_string(arena, "nan");
+		return;
+	}
+	if (value < 0)
+	{
+		push_array(arena, u8, 1)[0] = '-';
+		value = -value;
+	}
+	if (value * 0.0 != 0.0 || value >= 18446744073709551616.0)
+	{
+		_push_string(arena, "inf");
+		return;
+	}
+
+	u64 natural_part = (u64)value;
+	f64 frac         = value - (f64)natural_part;
+
+	/* NOTE(yago.aispuro): se redondea sobre la fraccion escalada en vez de sumar 0.5*10^-p al
+	 * valor entero, que pierde un ulp en los empates (2.75 con precision 1 daba 2.7) */
+	f64 scale = 1.0;
+	for (u32 i = 0; i < precision; i++) scale *= 10.0;
+
+	u64 frac_digits = (u64)(frac * scale + 0.5);
+	if (frac_digits >= (u64)scale)
+	{
+		natural_part += 1;
+		frac_digits   = 0;
+	}
+
+	_push_str_u64(arena, natural_part);
+
+	if (precision > 0)
+	{
+		u8 *out = push_array(arena, u8, precision + 1);
+		out[0] = '.';
+		for (u32 i = precision; i > 0; i--)
+		{
+			out[i]       = (u8)('0' + (u32)(frac_digits % 10));
+			frac_digits /= 10;
+		}
+	}
+}
+
+root_function String8
+vpush_stringf(Arena *arena, char *fmt, _va_list ap)
 {
 	Temp_Arena scratch = get_scratch();
-	Arena *t = scratch.arena;
-	usize base = t->used;
-
-	_va_list ap;
-	_va_start(ap, fmt);
+	Arena *t      = scratch.arena;
+	Arena *t_tail = t->tail;
+	usize  base   = t_tail->used;
 
 	for (char *p = fmt; *p; )
 	{
@@ -795,7 +719,7 @@ push_stringf(Arena *arena, char *fmt, ...)
 				u8 *ptr = _va_arg(ap, u8 *);
 				usize len = _va_arg(ap, usize);
 				u8 *out = push_array(t, u8, len);
-				for (usize i = 0; i < len; i++) out[i] = ptr[i];
+				mem_copy(out, ptr, len);
 			}
 			else
 			{
@@ -849,73 +773,85 @@ push_stringf(Arena *arena, char *fmt, ...)
 			else if (_fmt_match(&p, "i32"))   _push_str_i64(t, (i64)_va_arg(ap, i32));
 			else if (_fmt_match(&p, "i16"))   _push_str_i64(t, (i64)_va_arg(ap, i32));
 			else if (_fmt_match(&p, "i8"))    _push_str_i64(t, (i64)_va_arg(ap, i32));
+			else if (_fmt_match(&p, "f32")) { u32 prec = _fmt_parse_precision(&p, 6); _push_str_f64(t, _va_arg(ap, f64), prec); }
+			else if (_fmt_match(&p, "f64")) { u32 prec = _fmt_parse_precision(&p, 6); _push_str_f64(t, _va_arg(ap, f64), prec); }
 			else if (_fmt_match(&p, "b32"))
 			{
 				b32 v = _va_arg(ap, b32);
-				char *s = v ? "true" : "false";
-				for (; *s; s++) push_array(t, u8, 1)[0] = (u8)*s;
+				_push_string(t, v ? "true" : "false");
 			}
-			else if (_fmt_match(&p, "c"))  _push_str_codepoint(t, _va_arg(ap, u32));
-			else if (_fmt_match(&p, "s"))
+			else if (_fmt_match(&p, "cstr")) _push_string(t, _va_arg(ap, char *));
+			else if (_fmt_match(&p, "c"))    _push_str_codepoint(t, _va_arg(ap, u32));
+			else if (_fmt_match(&p, "str"))
 			{
-				char *s = _va_arg(ap, char *);
-				for (; *s; s++) push_array(t, u8, 1)[0] = (u8)*s;
+				String8 s = _va_arg(ap, String8);
+				u8 *dst = push_array(t, u8, s.size);
+				mem_copy(dst, s.str, s.size);
 			}
 			else push_array(t, u8, 1)[0] = '%';
 		}
 		else
 		{
-			push_array(t, u8, 1)[0] = (u8)*p++;
+			char *run_start = p;
+			while (*p && *p != '%' && !(*p == '#' && p[1] == '%')) p++;
+			usize run_size = (usize)(p - run_start);
+			u8 *out = push_array(t, u8, run_size);
+			mem_copy(out, run_start, run_size);
 		}
 	}
 
-	_va_end(ap);
-
-	usize len = t->used - base;
-	u8 *buf   = t->base_address + base;
+	assert_always(t->tail == t_tail);
+	usize len = t_tail->used - base;
+	u8 *buf   = t_tail->base_address + base;
 	u8 *out   = push_array(arena, u8, len);
-	for (usize i = 0; i < len; i++) out[i] = buf[i];
+	mem_copy(out, buf, len);
 
 	release_scratch(scratch);
+
 	return (String8){out, len};
 }
 
-struct Vec2F32
+root_function String8
+push_stringf(Arena *arena, char *fmt, ...)
 {
-	float x;
-	float y;
-};
+	_va_list ap;
+	_va_start(ap, fmt);
+	String8 result = vpush_stringf(arena, fmt, ap);
+	_va_end(ap);
 
-struct Vec4F32
+	return result;
+}
+
+root_function StringBuilder8
+sb_init(Arena *arena)
 {
-	float x;
-	float y;
-	float z;
-	float w;
-};
+	StringBuilder8 result;
+	result.saved_arena = temp_arena_get(arena);
+	return result;
+}
 
-struct Rng2F32
+root_function void
+sb_pushf(StringBuilder8 *sb, char *fmt, ...)
 {
-	Vec2F32 min;
-	Vec2F32 max;
-};
+	_va_list ap;
+	_va_start(ap, fmt);
+	vpush_stringf(sb->saved_arena.arena, fmt, ap);
+	_va_end(ap);
+}
 
-struct RectU16 { u16 x, y, w, h; };
-struct RectU32 { u32 x, y, w, h; };
-
-struct Set
+root_function String8
+sb_build(StringBuilder8 *sb)
 {
-	u64 *slots;
-	u32  cap;
-	u32  count;
-};
+	Arena *tail = sb->saved_arena.arena->tail;
+	assert_always(tail == sb->saved_arena.saved_tail);
 
-struct Mat3x3F32
-{
-	float v[3][3];
-};
+	String8 result;
+	result.str  = tail->base_address + sb->saved_arena.saved_used;
+	result.size = tail->used - sb->saved_arena.saved_used;
+	return result;
+}
 
-func Vec2F32
+root_function Vec2F32
 v2f(float x, float y)
 {
 	Vec2F32 r;
@@ -924,7 +860,7 @@ v2f(float x, float y)
 	return r;
 }
 
-func Vec4F32
+root_function Vec4F32
 v4f(float x, float y, float z, float w)
 {
 	Vec4F32 r;
@@ -935,13 +871,13 @@ v4f(float x, float y, float z, float w)
 	return r;
 }
 
-func Vec4F32
+root_function Vec4F32
 v4f_0(void)
 {
 	return v4f(0.f, 0.f, 0.f, 0.f);
 }
 
-func Rng2F32
+root_function Rng2F32
 rng2f(Vec2F32 mn, Vec2F32 mx)
 {
 	Rng2F32 r;
@@ -950,10 +886,7 @@ rng2f(Vec2F32 mn, Vec2F32 mx)
 	return r;
 }
 
-struct Vec2S32 { i32 x; i32 y; };
-struct Rng2S32 { Vec2S32 min; Vec2S32 max; };
-
-func Vec2S32
+root_function Vec2S32
 v2s32(i32 x, i32 y)
 {
 	Vec2S32 v;
@@ -962,7 +895,7 @@ v2s32(i32 x, i32 y)
 	return v;
 }
 
-func Rng2S32
+root_function Rng2S32
 rng2s32(Vec2S32 mn, Vec2S32 mx)
 {
 	Rng2S32 r;
@@ -971,7 +904,7 @@ rng2s32(Vec2S32 mn, Vec2S32 mx)
 	return r;
 }
 
-func Mat3x3F32
+root_function Mat3x3F32
 mat3x3f_identity(void)
 {
 	Mat3x3F32 r = {0};
@@ -981,7 +914,7 @@ mat3x3f_identity(void)
 	return r;
 }
 
-func Mat3x3F32
+root_function Mat3x3F32
 mat3x3f_mul(Mat3x3F32 a, Mat3x3F32 b)
 {
 	Mat3x3F32 r = {0};
@@ -992,12 +925,7 @@ mat3x3f_mul(Mat3x3F32 a, Mat3x3F32 b)
 	return r;
 }
 
-struct Mat4x4F32
-{
-	float v[4][4];
-};
-
-func Mat4x4F32
+root_function Mat4x4F32
 mat4x4f_identity(void)
 {
 	Mat4x4F32 r = {0};
@@ -1008,7 +936,7 @@ mat4x4f_identity(void)
 	return r;
 }
 
-func Mat4x4F32
+root_function Mat4x4F32
 mat4x4f_mul(Mat4x4F32 a, Mat4x4F32 b)
 {
 	Mat4x4F32 r = {0};
@@ -1019,7 +947,7 @@ mat4x4f_mul(Mat4x4F32 a, Mat4x4F32 b)
 	return r;
 }
 
-func Vec4F32
+root_function Vec4F32
 mat4x4f_mul_v4f(Mat4x4F32 m, Vec4F32 v)
 {
 	Vec4F32 r;
@@ -1030,7 +958,7 @@ mat4x4f_mul_v4f(Mat4x4F32 m, Vec4F32 v)
 	return r;
 }
 
-func u32
+root_function u32
 cubic_roots_01(float a, float b, float c, float d, float roots[3])
 {
 	u32 count = 0;
@@ -1190,7 +1118,7 @@ cubic_roots_01(float a, float b, float c, float d, float roots[3])
 	return count;
 }
 
-func Rng2F32
+root_function Rng2F32
 bezier3_bounds(Vec2F32 p0, Vec2F32 p1, Vec2F32 p2, Vec2F32 p3)
 {
 	Mat4x4F32 bernstein = {{{1.f, 0.f, 0.f, 0.f},
@@ -1274,7 +1202,9 @@ bezier3_bounds(Vec2F32 p0, Vec2F32 p1, Vec2F32 p2, Vec2F32 p3)
 	return rng2f(v2f(min_x, min_y), v2f(max_x, max_y));
 }
 
-func Set
+/* Hash set */
+
+root_function Set
 set_make(Arena *arena, u32 cap)
 {
 	Set s;
@@ -1284,7 +1214,7 @@ set_make(Arena *arena, u32 cap)
 	return s;
 }
 
-func b32
+root_function b32
 set_insert(Set *s, u64 key)
 {
 	u32 slot = (u32)(XXH3_64bits(&key, sizeof(u64)) & (u64)(s->cap - 1));
@@ -1297,7 +1227,7 @@ set_insert(Set *s, u64 key)
 	return 0;
 }
 
-func b32
+root_function b32
 set_contains(Set *s, u64 key)
 {
 	u32 slot = (u32)(XXH3_64bits(&key, sizeof(u64)) & (u64)(s->cap - 1));
