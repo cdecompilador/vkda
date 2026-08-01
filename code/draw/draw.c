@@ -68,7 +68,9 @@ dr_push_xform(Mat3x3F32 xform)
 {
 	DR_Bucket *b = dr_local.active_bucket;
 	assert(b != 0 && b->xform_stack_count < DR_STACK_MAX);
-	b->xform_stack[b->xform_stack_count++] = xform;
+	/* NOTE(yago.aispuro): se compone con el de arriba, si no anidar scopes no acumularia */
+	Mat3x3F32 parent = b->xform_stack[b->xform_stack_count - 1];
+	b->xform_stack[b->xform_stack_count++] = mat3x3f_mul(parent, xform);
 	b->stack_gen++;
 }
 
@@ -122,7 +124,10 @@ dr_push_transparency(float transparency)
 {
 	DR_Bucket *b = dr_local.active_bucket;
 	assert(b != 0 && b->transparency_stack_count < DR_STACK_MAX);
-	b->transparency_stack[b->transparency_stack_count++] = transparency;
+	/* NOTE(yago.aispuro): se compone multiplicando opacidades: 1-(1-a)*(1-b) */
+	float parent = b->transparency_stack[b->transparency_stack_count - 1];
+	b->transparency_stack[b->transparency_stack_count++] =
+		1.f - (1.f - parent) * (1.f - transparency);
 	b->stack_gen++;
 }
 
@@ -190,7 +195,7 @@ _dr_gizmo_push(Arena *arena)
 }
 
 root_function R_Rect2DInst *
-dr_rect2d(Rng2F32 dst, Vec4F32 color, float corner_radius, float border_thickness)
+dr_rect2d_ex(Rng2F32 dst, Vec4F32 colors[4], float corner_radii[4], float border_thickness)
 {
 	DR_Bucket *bucket = dr_local.active_bucket;
 	assert(bucket != 0);
@@ -225,19 +230,27 @@ dr_rect2d(Rng2F32 dst, Vec4F32 color, float corner_radius, float border_thicknes
 
 	R_Rect2DInst *inst = (R_Rect2DInst *)r_batch_list_push_inst(arena, &group->batches, 256);
 	inst->dst = dst;
-	inst->colors[0] = color;
-	inst->colors[1] = color;
-	inst->colors[2] = color;
-	inst->colors[3] = color;
-	inst->corner_radii[0] = corner_radius;
-	inst->corner_radii[1] = corner_radius;
-	inst->corner_radii[2] = corner_radius;
-	inst->corner_radii[3] = corner_radius;
+	inst->colors[0] = colors[0];
+	inst->colors[1] = colors[1];
+	inst->colors[2] = colors[2];
+	inst->colors[3] = colors[3];
+	inst->corner_radii[0] = corner_radii[0];
+	inst->corner_radii[1] = corner_radii[1];
+	inst->corner_radii[2] = corner_radii[2];
+	inst->corner_radii[3] = corner_radii[3];
 	inst->border_thickness = border_thickness;
 	inst->white_texture_override = 1;
 
 	bucket->last_cmd_stack_gen = bucket->stack_gen;
 	return inst;
+}
+
+root_function R_Rect2DInst *
+dr_rect2d(Rng2F32 dst, Vec4F32 color, float corner_radius, float border_thickness)
+{
+	Vec4F32 colors[4] = { color, color, color, color };
+	float radii[4] = { corner_radius, corner_radius, corner_radius, corner_radius };
+	return dr_rect2d_ex(dst, colors, radii, border_thickness);
 }
 
 root_function R_Rect2DInst *
@@ -461,7 +474,7 @@ dr_fill(Vec4F32 color)
 }
 
 root_function void
-dr_stroke(Vec4F32 color, float thickness)
+dr_stroke_style(Vec4F32 color, float thickness)
 {
 	dr_local.stroke_style = color;
 	dr_local.line_width = thickness;

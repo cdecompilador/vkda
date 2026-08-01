@@ -27,6 +27,20 @@ struct R_SW_StrokeTarget
 };
 typedef struct R_SW_StrokeTarget R_SW_StrokeTarget;
 
+struct R_SW_Xform2D
+{
+	f32 scale_x;
+	f32 scale_y;
+	f32 offset_x;
+	f32 offset_y;
+	f32 scale_avg;
+	f32 alpha_scale;
+};
+typedef struct R_SW_Xform2D R_SW_Xform2D;
+
+internal_function R_SW_Xform2D _r_sw_xform_from_params(R_BatchGroup2DParams *params);
+internal_function Vec2F32      _r_sw_xform_apply(R_SW_Xform2D xform, Vec2F32 point);
+
 internal_function float _r_sw_sqrt(float x);
 internal_function f32   _r_sw_expf_neg(f32 x);
 internal_function float _r_sw_fabs(float x);
@@ -48,12 +62,26 @@ internal_function void _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst
                                             R_BatchGroup2DParams *params, Rng2F32 clip,
                                             enum R_BlendMode blend_mode);
 internal_function void _r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst,
-                                               Rng2F32 clip, enum R_BlendMode blend_mode);
+                                               R_BatchGroup2DParams *params, Rng2F32 clip,
+                                               enum R_BlendMode blend_mode);
 internal_function void _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst,
-                                              Rng2F32 clip, enum R_BlendMode blend_mode);
+                                              R_BatchGroup2DParams *params, Rng2F32 clip,
+                                              enum R_BlendMode blend_mode);
 internal_function void _r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst,
-                                             Rng2F32 clip, enum R_BlendMode blend_mode);
+                                             R_BatchGroup2DParams *params, Rng2F32 clip,
+                                             enum R_BlendMode blend_mode);
 internal_function void _r_sw_rasterize_gizmo(R_SW_Window *win, R_GizmoInst *inst,
-                                             Rng2F32 clip, enum R_BlendMode blend_mode);
-internal_function void _r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *p,
+                                             R_BatchGroup2DParams *params, Rng2F32 clip,
+                                             enum R_BlendMode blend_mode);
+#define r_sw_blur_column_block 16
+#define r_sw_blur_max_radius   128
+
+internal_function i32   _r_sw_box_radius_from_sigma(f32 sigma);
+internal_function void  _r_sw_box_blur_horizontal(u8 *restrict source, u8 *restrict destination,
+                                                  i32 width, i32 stride, i32 radius,
+                                                  usize row_first, usize row_opl);
+internal_function void  _r_sw_box_blur_vertical(u8 *restrict source, u8 *restrict destination,
+                                                i32 stride, i32 height, i32 radius,
+                                                usize column_first, usize column_opl);
+internal_function void _r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *params,
                                             Rng2F32 clip, enum R_BlendMode blend_mode);

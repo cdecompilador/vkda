@@ -103,6 +103,10 @@ root_function void dr_pop_tex_sample_kind(void);
 
 root_function R_Rect2DInst *dr_rect2d(Rng2F32 dst, Vec4F32 color, float corner_radius,
                                       float border_thickness);
+/* NOTE(yago.aispuro): indices de colors y corner_radii: 0=arriba-izq, 1=arriba-der,
+ * 2=abajo-izq, 3=abajo-der */
+root_function R_Rect2DInst *dr_rect2d_ex(Rng2F32 dst, Vec4F32 colors[4], float corner_radii[4],
+                                         float border_thickness);
 root_function R_Rect2DInst *dr_img2d(Rng2F32 dst, Rng2F32 src, R_Handle tex, Vec4F32 tint,
                                      float corner_radius);
 root_function R_GizmoInst  *dr_line2d(Vec2F32 p0, Vec2F32 p1, Vec4F32 color, float thickness);
@@ -117,7 +121,7 @@ root_function void dr_line_to(Vec2F32 p);
 root_function void dr_bezier_to(Vec2F32 cp1, Vec2F32 cp2, Vec2F32 p);
 root_function void dr_close_path(void);
 root_function void dr_fill(Vec4F32 color);
-root_function void dr_stroke(Vec4F32 color, float thickness);
+root_function void dr_stroke_style(Vec4F32 color, float thickness);
 root_function void dr_blur(Rng2F32 dst, Rng2F32 src, R_Handle tex, f32 blur_size);
 
 root_function Vec2F32     dr_text2d(Vec2F32 pos, String8 text, float font_size,

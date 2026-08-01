@@ -297,13 +297,58 @@ _r_sw_blend_pixel(u32 *dst, u32 src_rgb, u32 src_a8, enum R_BlendMode mode, f32 
 	}
 }
 
+internal_function R_SW_Xform2D
+_r_sw_xform_from_params(R_BatchGroup2DParams *params)
+{
+	/* NOTE(yago.aispuro): del xform solo se aplica traslacion y escala. Mat3x3F32 es row-major con
+	 * el vector como columna, asi que la traslacion vive en la ultima columna */
+	R_SW_Xform2D result;
+	result.scale_x     = 1.f;
+	result.scale_y     = 1.f;
+	result.offset_x    = 0.f;
+	result.offset_y    = 0.f;
+	result.alpha_scale = 1.f;
+	if (params != 0)
+	{
+		result.scale_x     = params->xform.v[0][0];
+		result.scale_y     = params->xform.v[1][1];
+		result.offset_x    = params->xform.v[0][2];
+		result.offset_y    = params->xform.v[1][2];
+		result.alpha_scale = 1.f - params->transparency;
+	}
+	if (result.alpha_scale < 0.f) result.alpha_scale = 0.f;
+	if (result.alpha_scale > 1.f) result.alpha_scale = 1.f;
+	/* NOTE(yago.aispuro): con escala no uniforme el radio y el grosor no tienen un valor correcto
+	 * unico, la media es la aproximacion razonable */
+	result.scale_avg = (result.scale_x + result.scale_y) * 0.5f;
+	return result;
+}
+
+internal_function Vec2F32
+_r_sw_xform_apply(R_SW_Xform2D xform, Vec2F32 point)
+{
+	return v2f(point.x * xform.scale_x + xform.offset_x,
+	           point.y * xform.scale_y + xform.offset_y);
+}
+
 internal_function void
 _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
                      R_BatchGroup2DParams *params,
                      Rng2F32 clip, enum R_BlendMode blend_mode)
 {
-	i32 x0 = (i32)inst->dst.min.x, y0 = (i32)inst->dst.min.y;
-	i32 x1 = (i32)inst->dst.max.x, y1 = (i32)inst->dst.max.y;
+	R_SW_Xform2D xform = _r_sw_xform_from_params(params);
+	f32 alpha_scale = xform.alpha_scale;
+	if (alpha_scale <= 0.f) return;
+
+	Vec2F32 dst_min = _r_sw_xform_apply(xform, inst->dst.min);
+	Vec2F32 dst_max = _r_sw_xform_apply(xform, inst->dst.max);
+	float min_x = dst_min.x;
+	float min_y = dst_min.y;
+	float max_x = dst_max.x;
+	float max_y = dst_max.y;
+
+	i32 x0 = (i32)floorf(min_x), y0 = (i32)floorf(min_y);
+	i32 x1 = (i32)ceilf(max_x),  y1 = (i32)ceilf(max_y);
 	if (x0 < (i32)clip.min.x) x0 = (i32)clip.min.x;
 	if (y0 < (i32)clip.min.y) y0 = (i32)clip.min.y;
 	if (x1 > (i32)clip.max.x) x1 = (i32)clip.max.x;
@@ -313,8 +358,8 @@ _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
 	if (y1 > (i32)win->height) y1 = (i32)win->height;
 	if (x0 >= x1 || y0 >= y1) return;
 
-	float dst_w = inst->dst.max.x - inst->dst.min.x;
-	float dst_h = inst->dst.max.y - inst->dst.min.y;
+	float dst_w = max_x - min_x;
+	float dst_h = max_y - min_y;
 	if (dst_w <= 0.f || dst_h <= 0.f) return;
 	float inv_dst_w = 1.f / dst_w;
 	float inv_dst_h = 1.f / dst_h;
@@ -329,15 +374,24 @@ _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
 
 	b32 nearest = (params == 0 || params->tex_sample_kind == R_TexSampleKind_Nearest);
 
-	float r_tl = inst->corner_radii[0];
-	float r_tr = inst->corner_radii[1];
-	float r_bl = inst->corner_radii[2];
-	float r_br = inst->corner_radii[3];
+	/* NOTE(yago.aispuro): indices de corner_radii y colors: 0=arriba-izq, 1=arriba-der,
+	 * 2=abajo-izq, 3=abajo-der */
+	float half_w = dst_w * 0.5f;
+	float half_h = dst_h * 0.5f;
+	float center_x = min_x + half_w;
+	float center_y = min_y + half_h;
 
-	float min_x = inst->dst.min.x;
-	float min_y = inst->dst.min.y;
-	float max_x = inst->dst.max.x;
-	float max_y = inst->dst.max.y;
+	float max_radius = half_w < half_h ? half_w : half_h;
+	float r_tl = inst->corner_radii[0] * xform.scale_avg;
+	float r_tr = inst->corner_radii[1] * xform.scale_avg;
+	float r_bl = inst->corner_radii[2] * xform.scale_avg;
+	float r_br = inst->corner_radii[3] * xform.scale_avg;
+	if (r_tl > max_radius) r_tl = max_radius;
+	if (r_tr > max_radius) r_tr = max_radius;
+	if (r_bl > max_radius) r_bl = max_radius;
+	if (r_br > max_radius) r_br = max_radius;
+
+	float border_thickness = inst->border_thickness * xform.scale_avg;
 
 	for (i32 y = y0; y < y1; y++)
 	{
@@ -348,50 +402,35 @@ _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
 		{
 			float fx = ((float)x + 0.5f - min_x) * inv_dst_w;
 
-			/* Check corner rounding with antialiasing */
-			f32 coverage = 1.f;
+			/* SDF de rounded box: da AA en los cuatro lados y las cuatro esquinas, y permite
+			   sacar el borde restando la misma figura contraida */
 			float px = (float)x + 0.5f;
 			float py = (float)y + 0.5f;
 
-			/* Top-left corner */
-			if (px < min_x + r_tl && py < min_y + r_tl)
+			float rel_x = px - center_x;
+			float rel_y = py - center_y;
+			float radius = rel_x < 0.f ? (rel_y < 0.f ? r_tl : r_bl)
+			                           : (rel_y < 0.f ? r_tr : r_br);
+
+			float qx = (rel_x < 0.f ? -rel_x : rel_x) - (half_w - radius);
+			float qy = (rel_y < 0.f ? -rel_y : rel_y) - (half_h - radius);
+			float qx_pos = qx > 0.f ? qx : 0.f;
+			float qy_pos = qy > 0.f ? qy : 0.f;
+			float outside = sqrtf(qx_pos*qx_pos + qy_pos*qy_pos);
+			float inside  = qx > qy ? qx : qy;
+			if (inside > 0.f) inside = 0.f;
+			float dist = outside + inside - radius;
+
+			f32 coverage = 0.5f - dist;
+			if (coverage <= 0.f) continue;
+			if (coverage > 1.f) coverage = 1.f;
+
+			if (border_thickness > 0.f)
 			{
-				float dx = px - (min_x + r_tl);
-				float dy = py - (min_y + r_tl);
-				float dist = sqrtf(dx*dx + dy*dy);
-				coverage = 1.f - (dist - r_tl);
-				if (coverage < 0.001f) continue;
-				if (coverage > 1.f) coverage = 1.f;
-			}
-			/* Top-right corner */
-			else if (px > max_x - r_tr && py < min_y + r_tr)
-			{
-				float dx = px - (max_x - r_tr);
-				float dy = py - (min_y + r_tr);
-				float dist = sqrtf(dx*dx + dy*dy);
-				coverage = 1.f - (dist - r_tr);
-				if (coverage < 0.001f) continue;
-				if (coverage > 1.f) coverage = 1.f;
-			}
-			/* Bottom-left corner */
-			else if (px < min_x + r_bl && py > max_y - r_bl)
-			{
-				float dx = px - (min_x + r_bl);
-				float dy = py - (max_y - r_bl);
-				float dist = sqrtf(dx*dx + dy*dy);
-				coverage = 1.f - (dist - r_bl);
-				if (coverage < 0.001f) continue;
-				if (coverage > 1.f) coverage = 1.f;
-			}
-			/* Bottom-right corner */
-			else if (px > max_x - r_br && py > max_y - r_br)
-			{
-				float dx = px - (max_x - r_br);
-				float dy = py - (max_y - r_br);
-				float dist = sqrtf(dx*dx + dy*dy);
-				coverage = 1.f - (dist - r_br);
-				if (coverage < 0.001f) continue;
-				if (coverage > 1.f) coverage = 1.f;
+				float inner = 0.5f - (dist + border_thickness);
+				if (inner > 1.f) inner = 1.f;
+				if (inner > 0.f) coverage -= inner;
+				if (coverage <= 0.f) continue;
 			}
 
 			float w00 = (1.f-fx)*(1.f-fy), w10 = fx*(1.f-fy);
@@ -414,7 +453,7 @@ _r_sw_rasterize_rect(R_SW_Window *win, R_Rect2DInst *inst,
 			}
 
 			u32 rgb = _r_sw_pack_color(color);
-			u32 a8  = (u32)(color.w * 255.f + 0.5f);
+			u32 a8  = (u32)(color.w * alpha_scale * 255.f + 0.5f);
 			if (a8 > 255) a8 = 255;
 			_r_sw_blend_pixel(row + x, rgb, a8, blend_mode, coverage);
 		}
@@ -487,10 +526,19 @@ _r_sw_wu_line(R_SW_StrokeTarget *target,
 }
 
 internal_function void
-_r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_BlendMode blend_mode)
+_r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, R_BatchGroup2DParams *params,
+                        Rng2F32 clip, enum R_BlendMode blend_mode)
 {
-	Vec4F32 px = v4f(inst->p0.x, inst->p1.x, inst->p2.x, inst->p3.x);
-	Vec4F32 py = v4f(inst->p0.y, inst->p1.y, inst->p2.y, inst->p3.y);
+	R_SW_Xform2D xform = _r_sw_xform_from_params(params);
+	if (xform.alpha_scale <= 0.f) return;
+
+	Vec2F32 q0 = _r_sw_xform_apply(xform, inst->p0);
+	Vec2F32 q1 = _r_sw_xform_apply(xform, inst->p1);
+	Vec2F32 q2 = _r_sw_xform_apply(xform, inst->p2);
+	Vec2F32 q3 = _r_sw_xform_apply(xform, inst->p3);
+
+	Vec4F32 px = v4f(q0.x, q1.x, q2.x, q3.x);
+	Vec4F32 py = v4f(q0.y, q1.y, q2.y, q3.y);
 
 	Mat4x4F32 bernstein = {{{1.f, 0.f, 0.f, 0.f},
 	                         {-3.f, 3.f, 0.f, 0.f},
@@ -500,7 +548,7 @@ _r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum 
 	Vec4F32 bx = mat4x4f_mul_v4f(bernstein, px);
 	Vec4F32 by = mat4x4f_mul_v4f(bernstein, py);
 
-	f32 half_f = inst->thickness * 0.5f + 0.5f;
+	f32 half_f = inst->thickness * xform.scale_avg * 0.5f + 0.5f;
 	i32 cx0 = (i32)clip.min.x, cy0 = (i32)clip.min.y;
 	i32 cx1 = (i32)clip.max.x, cy1 = (i32)clip.max.y;
 
@@ -508,14 +556,14 @@ _r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum 
 	target.fb_pixels = win->pixels;
 	target.fb_stride = win->width;
 	target.fb_rgb    = _r_sw_pack_color(inst->color);
-	target.fb_a8     = (u32)(inst->color.w * 255.f + 0.5f);
+	target.fb_a8     = (u32)(inst->color.w * xform.alpha_scale * 255.f + 0.5f);
 	target.fb_mode   = blend_mode;
 	target.clip_x0 = cx0; target.clip_y0 = cy0;
 	target.clip_x1 = cx1; target.clip_y1 = cy1;
 
-	float d01 = _r_sw_fabs(inst->p1.x - inst->p0.x) + _r_sw_fabs(inst->p1.y - inst->p0.y);
-	float d12 = _r_sw_fabs(inst->p2.x - inst->p1.x) + _r_sw_fabs(inst->p2.y - inst->p1.y);
-	float d23 = _r_sw_fabs(inst->p3.x - inst->p2.x) + _r_sw_fabs(inst->p3.y - inst->p2.y);
+	float d01 = _r_sw_fabs(q1.x - q0.x) + _r_sw_fabs(q1.y - q0.y);
+	float d12 = _r_sw_fabs(q2.x - q1.x) + _r_sw_fabs(q2.y - q1.y);
+	float d23 = _r_sw_fabs(q3.x - q2.x) + _r_sw_fabs(q3.y - q2.y);
 	float polyline_len = d01 + d12 + d23;
 	i32 steps = (i32)(polyline_len * 1.5f);
 	if (steps < 64) steps = 64;
@@ -524,7 +572,7 @@ _r_sw_rasterize_bezier3(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum 
 
 	f32 prev_x = bx.x;
 	f32 prev_y = by.x;
-	f32 last_x = inst->p3.x, last_y = inst->p3.y;
+	f32 last_x = q3.x, last_y = q3.y;
 
 	for (i32 i = 1; i <= steps; i++)
 	{
@@ -585,13 +633,17 @@ _r_sw_stroke_bezier_segment(R_SW_StrokeTarget *target, Vec2F32 sp0, Vec2F32 sp1,
 }
 
 internal_function void
-_r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_BlendMode blend_mode)
+_r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, R_BatchGroup2DParams *params,
+                       Rng2F32 clip, enum R_BlendMode blend_mode)
 {
-	f32  half_f       = inst->thickness * 0.5f + 0.5f;
+	R_SW_Xform2D xform = _r_sw_xform_from_params(params);
+	if (xform.alpha_scale <= 0.f) return;
+
+	f32  half_f       = inst->thickness * xform.scale_avg * 0.5f + 0.5f;
 	u32  stroke_rgb   = _r_sw_pack_color(inst->color);
-	u32  stroke_a8    = (u32)(inst->color.w * 255.f + 0.5f);
+	u32  stroke_a8    = (u32)(inst->color.w * xform.alpha_scale * 255.f + 0.5f);
 	u32  fill_rgb     = _r_sw_pack_color(inst->fill_color);
-	u32  fill_a8      = (u32)(inst->fill_color.w * 255.f + 0.5f);
+	u32  fill_a8      = (u32)(inst->fill_color.w * xform.alpha_scale * 255.f + 0.5f);
 	i32 cx0 = (i32)clip.min.x, cy0 = (i32)clip.min.y;
 	i32 cx1 = (i32)clip.max.x, cy1 = (i32)clip.max.y;
 	i32 ww  = (i32)win->width,  wh  = (i32)win->height;
@@ -608,8 +660,10 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 
 	if (fill_a8 >= 1)
 	{
-		i32 y_begin = (i32)inst->bounds.min.y;
-		i32 y_end   = (i32)inst->bounds.max.y + 1;
+		Vec2F32 bounds_min = _r_sw_xform_apply(xform, inst->bounds.min);
+		Vec2F32 bounds_max = _r_sw_xform_apply(xform, inst->bounds.max);
+		i32 y_begin = (i32)bounds_min.y;
+		i32 y_end   = (i32)bounds_max.y + 1;
 		if (y_begin < cy0) y_begin = cy0;
 		if (y_end   > cy1) y_end   = cy1;
 
@@ -624,10 +678,10 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 			{
 				for (u32 si = 0; si < b->segment_count && hit_count < 256; si++)
 				{
-					Vec2F32 q0 = b->points[3*si+0];
-					Vec2F32 q1 = b->points[3*si+1];
-					Vec2F32 q2 = b->points[3*si+2];
-					Vec2F32 q3 = b->points[3*si+3];
+					Vec2F32 q0 = _r_sw_xform_apply(xform, b->points[3*si+0]);
+					Vec2F32 q1 = _r_sw_xform_apply(xform, b->points[3*si+1]);
+					Vec2F32 q2 = _r_sw_xform_apply(xform, b->points[3*si+2]);
+					Vec2F32 q3 = _r_sw_xform_apply(xform, b->points[3*si+3]);
 
 					Vec4F32 bx  = mat4x4f_mul_v4f(bernstein, v4f(q0.x, q1.x, q2.x, q3.x));
 					Vec4F32 byv = mat4x4f_mul_v4f(bernstein, v4f(q0.y, q1.y, q2.y, q3.y));
@@ -749,8 +803,10 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 		for (u32 si = 0; si < b->segment_count; si++)
 		{
 			_r_sw_stroke_bezier_segment(&stroke_target,
-				b->points[3*si+0], b->points[3*si+1],
-				b->points[3*si+2], b->points[3*si+3],
+				_r_sw_xform_apply(xform, b->points[3*si+0]),
+				_r_sw_xform_apply(xform, b->points[3*si+1]),
+				_r_sw_xform_apply(xform, b->points[3*si+2]),
+				_r_sw_xform_apply(xform, b->points[3*si+3]),
 				half_f);
 		}
 		if (b == inst->spline_last) break;
@@ -758,70 +814,50 @@ _r_sw_rasterize_spline(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R
 }
 
 internal_function void
-_r_sw_rasterize_gizmo(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip, enum R_BlendMode blend_mode)
+_r_sw_rasterize_gizmo(R_SW_Window *win, R_GizmoInst *inst, R_BatchGroup2DParams *params,
+                      Rng2F32 clip, enum R_BlendMode blend_mode)
 {
 	if (inst->kind == R_GizmoKind_Bezier3)
 	{
-		_r_sw_rasterize_bezier3(win, inst, clip, blend_mode);
+		_r_sw_rasterize_bezier3(win, inst, params, clip, blend_mode);
 		return;
 	}
 	if (inst->kind == R_GizmoKind_Spline)
 	{
-		_r_sw_rasterize_spline(win, inst, clip, blend_mode);
+		_r_sw_rasterize_spline(win, inst, params, clip, blend_mode);
 		return;
 	}
 	if (inst->kind == R_GizmoKind_Glyph)
 	{
-		_r_sw_rasterize_glyph(win, inst, clip, blend_mode);
+		_r_sw_rasterize_glyph(win, inst, params, clip, blend_mode);
 		return;
 	}
 
-	i32 x  = (i32)(inst->p0.x + 0.5f);
-	i32 y  = (i32)(inst->p0.y + 0.5f);
-	i32 x1 = (i32)(inst->p1.x + 0.5f);
-	i32 y1 = (i32)(inst->p1.y + 0.5f);
+	R_SW_Xform2D xform = _r_sw_xform_from_params(params);
+	if (xform.alpha_scale <= 0.f) return;
+
+	Vec2F32 q0 = _r_sw_xform_apply(xform, inst->p0);
+	Vec2F32 q1 = _r_sw_xform_apply(xform, inst->p1);
 
 	i32 cx0 = (i32)clip.min.x, cy0 = (i32)clip.min.y;
 	i32 cx1 = (i32)clip.max.x, cy1 = (i32)clip.max.y;
 	i32 ww  = (i32)win->width,  wh  = (i32)win->height;
+	if (cx0 < 0)  cx0 = 0;
+	if (cy0 < 0)  cy0 = 0;
+	if (cx1 > ww) cx1 = ww;
+	if (cy1 > wh) cy1 = wh;
 
-	i32 dx = x1 - x, dy = y1 - y;
-	i32 adx = dx < 0 ? -dx : dx;
-	i32 ady = dy < 0 ? -dy : dy;
-	i32 sx = dx > 0 ? 1 : -1;
-	i32 sy = dy > 0 ? 1 : -1;
-	i32 err = adx - ady;
-	i32 half = (i32)(inst->thickness * 0.5f + 0.5f);
-	u32 color = _r_sw_pack_color(inst->color);
+	R_SW_StrokeTarget target = {0};
+	target.fb_pixels = win->pixels;
+	target.fb_stride = win->width;
+	target.fb_rgb    = _r_sw_pack_color(inst->color);
+	target.fb_a8     = (u32)(inst->color.w * xform.alpha_scale * 255.f + 0.5f);
+	target.fb_mode   = blend_mode;
+	target.clip_x0 = cx0; target.clip_y0 = cy0;
+	target.clip_x1 = cx1; target.clip_y1 = cy1;
 
-	for (;;)
-	{
-		if (adx >= ady)
-		{
-			for (i32 t = -half; t <= half; t++)
-			{
-				i32 py = y + t;
-				if (x >= 0 && x < ww && py >= 0 && py < wh &&
-				    x >= cx0 && x < cx1 && py >= cy0 && py < cy1)
-					win->pixels[py * win->width + x] = color;
-			}
-		}
-		else
-		{
-			for (i32 t = -half; t <= half; t++)
-			{
-				i32 px = x + t;
-				if (px >= 0 && px < ww && y >= 0 && y < wh &&
-				    px >= cx0 && px < cx1 && y >= cy0 && y < cy1)
-					win->pixels[y * win->width + px] = color;
-			}
-		}
-
-		if (x == x1 && y == y1) break;
-		i32 e2 = 2 * err;
-		if (e2 > -ady) { err -= ady; x += sx; }
-		if (e2 <  adx) { err += adx; y += sy; }
-	}
+	f32 half_f = inst->thickness * xform.scale_avg * 0.5f + 0.5f;
+	_r_sw_wu_line(&target, q0.x, q0.y, q1.x, q1.y, half_f);
 }
 
 internal_function void
@@ -992,12 +1028,18 @@ _r_sw_rasterize_spline_to_atlas(u8 *atlas, u32 atlas_w, u32 ax, u32 ay,
 }
 
 internal_function void
-_r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip,
-                       enum R_BlendMode blend_mode)
+_r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, R_BatchGroup2DParams *params,
+                       Rng2F32 clip, enum R_BlendMode blend_mode)
 {
+	R_SW_Xform2D xform = _r_sw_xform_from_params(params);
+	if (xform.alpha_scale <= 0.f) return;
+
 	u32 codepoint = inst->glyph.codepoint;
-	u32 size_slot = (u32)(inst->glyph.font_size + 0.5f);
+	/* NOTE(yago.aispuro): el tamano escalado es la clave del slot de cache, asi que el glifo se
+	 * rasteriza al tamano final en vez de escalar un bitmap */
+	u32 size_slot = (u32)(inst->glyph.font_size * xform.scale_avg + 0.5f);
 	u32 font_id   = inst->glyph.font_id;
+	if (size_slot == 0) return;
 
 	FNT_CachedGlyphInfo *entry = fnt_cache_find(codepoint, size_slot, font_id);
 
@@ -1072,12 +1114,13 @@ _r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip,
 	u32  atlas_w = g_fnt_cache.atlas_w;
 
 	u32 fill_rgb  = _r_sw_pack_color(inst->fill_color);
-	u32 fill_a8   = (u32)(inst->fill_color.w * 255.f + 0.5f);
+	u32 fill_a8   = (u32)(inst->fill_color.w * xform.alpha_scale * 255.f + 0.5f);
 	u32 cont_rgb  = _r_sw_pack_color(inst->color);
-	u32 cont_a8   = (u32)(inst->color.w * 255.f + 0.5f);
+	u32 cont_a8   = (u32)(inst->color.w * xform.alpha_scale * 255.f + 0.5f);
 
-	i32 dest_x = (i32)(inst->p0.x + 0.5f);
-	i32 dest_y = (i32)(inst->p0.y + 0.5f) + entry->origin_y;
+	Vec2F32 dest = _r_sw_xform_apply(xform, inst->p0);
+	i32 dest_x = (i32)(dest.x + 0.5f);
+	i32 dest_y = (i32)(dest.y + 0.5f) + entry->origin_y;
 	i32 cx0 = (i32)clip.min.x, cy0 = (i32)clip.min.y;
 	i32 cx1 = (i32)clip.max.x, cy1 = (i32)clip.max.y;
 	i32 ww  = (i32)win->width,  wh  = (i32)win->height;
@@ -1100,89 +1143,327 @@ _r_sw_rasterize_glyph(R_SW_Window *win, R_GizmoInst *inst, Rng2F32 clip,
 	}
 }
 
+global_variable u8   *g_r_sw_blur_buffer_a;
+global_variable u8   *g_r_sw_blur_buffer_b;
+global_variable usize g_r_sw_blur_buffer_reserved;
+global_variable usize g_r_sw_blur_buffer_committed;
+
+internal_function i32
+_r_sw_box_radius_from_sigma(f32 sigma)
+{
+	/* NOTE(yago.aispuro): la varianza de una caja de radio r es (r*r + r)/3, tres pasadas suman
+	 * r*r + r; despejando r contra sigma*sigma sale esta raiz */
+	if (sigma <= 0.f) return 0;
+	f32 radius_float = 0.5f * (_r_sw_sqrt(1.f + 4.f * sigma * sigma) - 1.f);
+	i32 radius = (i32)(radius_float + 0.5f);
+	if (radius > r_sw_blur_max_radius) radius = r_sw_blur_max_radius;
+	return radius;
+}
+
 internal_function void
-_r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *p,
+_r_sw_box_blur_horizontal(u8 *restrict source, u8 *restrict destination,
+                          i32 width, i32 stride, i32 radius,
+                          usize row_first, usize row_opl)
+{
+	usize row_bytes     = (usize)stride * 4;
+	usize padding_bytes = (usize)(stride - width) * 4;
+
+	if (radius <= 0)
+	{
+		for (usize row = row_first; row < row_opl; row++)
+			mem_copy(destination + row * row_bytes, source + row * row_bytes, row_bytes);
+		return;
+	}
+
+	/* NOTE(yago.aispuro): (suma * reciprocal) >> 16 sustituye a la division por window_size. La
+	 * cota es exacta: suma <= 255*w y reciprocal <= (65536+w)/w, luego el producto desplazado 16
+	 * nunca pasa de 255 mientras w <= 257, que es lo que garantiza r_sw_blur_max_radius */
+	u16 window_size = (u16)(2 * radius + 1);
+	u16 reciprocal  = (u16)((1u << 16) / window_size + 1);
+
+	for (usize row = row_first; row < row_opl; row++)
+	{
+		u8 *source_row      = source      + row * row_bytes;
+		u8 *destination_row = destination + row * row_bytes;
+
+		u16 accumulator[4] = {0};
+		for (i32 offset = -radius; offset <= radius; offset++)
+		{
+			i32 sample_x = offset < 0 ? 0 : (offset >= width ? width - 1 : offset);
+			for (i32 channel = 0; channel < 4; channel++)
+				accumulator[channel] += source_row[sample_x * 4 + channel];
+		}
+
+		for (i32 x = 0; x < width; x++)
+		{
+			i32 leaving_x  = x - radius;
+			i32 entering_x = x + radius + 1;
+			if (leaving_x  < 0)      leaving_x  = 0;
+			if (entering_x >= width) entering_x = width - 1;
+
+			/* NOTE(yago.aispuro): entering - leaving promociona a int y puede ser negativo; al
+			 * truncar a u16 el wraparound es el definido por el estandar y el valor real de la
+			 * ventana nunca sale de [0, 65535], asi que el resultado es correcto */
+			for (i32 channel = 0; channel < 4; channel++)
+			{
+				destination_row[x * 4 + channel] =
+					(u8)(((u32)accumulator[channel] * reciprocal) >> 16);
+				accumulator[channel] = (u16)(accumulator[channel]
+				                             + source_row[entering_x * 4 + channel]
+				                             - source_row[leaving_x  * 4 + channel]);
+			}
+		}
+
+		if (padding_bytes != 0)
+			mem_zero(destination_row + (usize)width * 4, padding_bytes);
+	}
+}
+
+internal_function void
+_r_sw_box_blur_vertical(u8 *restrict source, u8 *restrict destination,
+                        i32 stride, i32 height, i32 radius,
+                        usize column_first, usize column_opl)
+{
+	usize row_bytes = (usize)stride * 4;
+
+	if (radius <= 0)
+	{
+		usize span = (column_opl - column_first) * 4;
+		if (span == 0) return;
+		for (i32 y = 0; y < height; y++)
+			mem_copy(destination + (usize)y * row_bytes + column_first * 4,
+			         source      + (usize)y * row_bytes + column_first * 4, span);
+		return;
+	}
+
+	u16 window_size = (u16)(2 * radius + 1);
+	u16 reciprocal  = (u16)((1u << 16) / window_size + 1);
+
+	for (usize column = column_first; column < column_opl; column += r_sw_blur_column_block)
+	{
+		usize column_bytes = column * 4;
+		u16   accumulator[r_sw_blur_column_block * 4] = {0};
+
+		for (i32 offset = -radius; offset <= radius; offset++)
+		{
+			i32 sample_y = offset < 0 ? 0 : (offset >= height ? height - 1 : offset);
+			u8 *sample_row = source + (usize)sample_y * row_bytes + column_bytes;
+			for (i32 index = 0; index < r_sw_blur_column_block * 4; index++)
+				accumulator[index] += sample_row[index];
+		}
+
+		for (i32 y = 0; y < height; y++)
+		{
+			i32 leaving_y  = y - radius;
+			i32 entering_y = y + radius + 1;
+			if (leaving_y  < 0)       leaving_y  = 0;
+			if (entering_y >= height) entering_y = height - 1;
+
+			u8 *destination_row = destination + (usize)y * row_bytes + column_bytes;
+			u8 *leaving_row     = source + (usize)leaving_y  * row_bytes + column_bytes;
+			u8 *entering_row    = source + (usize)entering_y * row_bytes + column_bytes;
+
+			for (i32 index = 0; index < r_sw_blur_column_block * 4; index++)
+			{
+				destination_row[index] = (u8)(((u32)accumulator[index] * reciprocal) >> 16);
+				accumulator[index] = (u16)(accumulator[index]
+				                           + entering_row[index] - leaving_row[index]);
+			}
+		}
+	}
+}
+
+internal_function void
+_r_sw_rasterize_blur(R_SW_Window *win, R_PassParams_Blur *params,
                      Rng2F32 clip, enum R_BlendMode blend_mode)
 {
-	// NOTE(user): Gaussian-blurred texture blit. Each lane clips [dst] to its tile.
-	// Alpha from the blurred texture sample drives blending via blend_mode.
-	if (p->blur_size <= 0.f || p->tex.v == 0) return;
+	/* NOTE(yago.aispuro): esta funcion tiene barreras internas, asi que todo return temprano tiene
+	 * que depender solo de datos identicos en todos los lanes. El recorte contra [clip], que si es
+	 * por lane, no aparece hasta la fase de composicion, ya despues de la ultima barrera */
+	R_SW_Tex2D *texture = _r_sw_tex_from_handle(params->tex);
+	if (params->blur_size <= 0.f || texture == 0 ||
+	    texture->format != R_Tex2DFormat_RGBA8 ||
+	    g_r_sw_blur_buffer_a == 0)
+		return;
 
-	R_SW_Tex2D *tex = _r_sw_tex_from_handle(p->tex);
-	if (tex == 0) return;
+	i32 viewport_width  = (i32)win->width;
+	i32 viewport_height = (i32)win->height;
 
-	// Intersect dst with lane clip
-	Rng2F32 dst = p->dst;
-	i32 x0 = (i32)(dst.min.x > clip.min.x ? dst.min.x : clip.min.x);
-	i32 y0 = (i32)(dst.min.y > clip.min.y ? dst.min.y : clip.min.y);
-	i32 x1 = (i32)(dst.max.x < clip.max.x ? dst.max.x : clip.max.x);
-	i32 y1 = (i32)(dst.max.y < clip.max.y ? dst.max.y : clip.max.y);
-	if (x0 >= x1 || y0 >= y1) return;
+	i32 blur_x0 = (i32)params->dst.min.x, blur_y0 = (i32)params->dst.min.y;
+	i32 blur_x1 = (i32)params->dst.max.x, blur_y1 = (i32)params->dst.max.y;
+	if (blur_x0 < 0) blur_x0 = 0;
+	if (blur_y0 < 0) blur_y0 = 0;
+	if (blur_x1 > viewport_width)  blur_x1 = viewport_width;
+	if (blur_y1 > viewport_height) blur_y1 = viewport_height;
+	if (blur_x0 >= blur_x1 || blur_y0 >= blur_y1) return;
 
-	// Kernel: radius = ceil(3 * sigma), capped at 8 → max 17×17 = 289 taps
-	i32 kr = (i32)(3.f * p->blur_size + 0.9999f);
-	if (kr > 8) kr = 8;
-	i32 kd = 2 * kr + 1;
+	i32 blur_width  = blur_x1 - blur_x0;
+	i32 blur_height = blur_y1 - blur_y0;
 
-	// Compute kernel weights once into scratch (not per pixel)
-	Temp_Arena scratch = get_scratch();
-	f32 *kweights = push_array(scratch.arena, f32, (usize)(kd * kd));
+	f32 destination_width  = params->dst.max.x - params->dst.min.x;
+	f32 destination_height = params->dst.max.y - params->dst.min.y;
+	f32 u_per_pixel = (params->src.max.x - params->src.min.x) / destination_width;
+	f32 v_per_pixel = (params->src.max.y - params->src.min.y) / destination_height;
+	f32 sigma_x = params->blur_size / (u_per_pixel * (f32)texture->size.x);
+	f32 sigma_y = params->blur_size / (v_per_pixel * (f32)texture->size.y);
 
-	f32 sig2_inv = 1.f / (2.f * p->blur_size * p->blur_size);
-	f32 wsum = 0.f;
-	for (i32 ky = -kr; ky <= kr; ky++)
+	/* NOTE(yago.aispuro): a media resolucion solo si la region es grande (el ahorro) y ademas
+	 * sigma es lo bastante ancha como para que el remuestreo no se note (la calidad) */
+	i32 downscale_log2 = 0;
+	if ((i64)blur_width * (i64)blur_height * 4 > (i64)viewport_width * (i64)viewport_height &&
+	    sigma_x >= 4.f && sigma_y >= 4.f)
+		downscale_log2 = 1;
+	i32 downscale = 1 << downscale_log2;
+
+	i32 buffer_width  = (blur_width  + downscale - 1) >> downscale_log2;
+	i32 buffer_height = (blur_height + downscale - 1) >> downscale_log2;
+	i32 buffer_stride = (i32)align_forward_usize((usize)buffer_width, r_sw_blur_column_block);
+	i32 radius_x = _r_sw_box_radius_from_sigma(sigma_x / (f32)downscale);
+	i32 radius_y = _r_sw_box_radius_from_sigma(sigma_y / (f32)downscale);
+
+	u8 *buffer_a = g_r_sw_blur_buffer_a;
+	u8 *buffer_b = g_r_sw_blur_buffer_b;
+	u8 *texture_pixels = _r_sw_tex_pixels(texture);
+
+	/* NOTE(yago.aispuro): fase por filas. El remuestreo y las tres cajas horizontales solo tocan
+	 * la fila que estan procesando, asi que un lane recorre su banda entera sin sincronizar */
 	{
-		for (i32 kx = -kr; kx <= kr; kx++)
+		usize row_first, row_opl;
+		lane_range((usize)buffer_height, &row_first, &row_opl);
+
+		for (usize buffer_y = row_first; buffer_y < row_opl; buffer_y++)
 		{
-			f32 w = _r_sw_expf_neg((f32)(kx*kx + ky*ky) * sig2_inv);
-			kweights[(ky + kr) * kd + (kx + kr)] = w;
-			wsum += w;
-		}
-	}
-	f32 inv_wsum = 1.f / wsum;
-
-	// UV mapping: dst screen pixel → src texture UV
-	f32 dst_w  = dst.max.x - dst.min.x;
-	f32 dst_h  = dst.max.y - dst.min.y;
-	f32 du_dx  = (p->src.max.x - p->src.min.x) / dst_w;
-	f32 dv_dy  = (p->src.max.y - p->src.min.y) / dst_h;
-	f32 du_tap = 1.f / (f32)tex->size.x; // one texel step in U
-	f32 dv_tap = 1.f / (f32)tex->size.y; // one texel step in V
-
-	for (i32 y = y0; y < y1; y++)
-	{
-		f32 v0 = p->src.min.y + ((f32)y + 0.5f - dst.min.y) * dv_dy;
-		for (i32 x = x0; x < x1; x++)
-		{
-			f32 u0 = p->src.min.x + ((f32)x + 0.5f - dst.min.x) * du_dx;
-			f32 acc_r = 0.f, acc_g = 0.f, acc_b = 0.f, acc_a = 0.f;
-
-			for (i32 ky = -kr; ky <= kr; ky++)
+			u8 *buffer_row = buffer_a + buffer_y * (usize)buffer_stride * 4;
+			for (i32 buffer_x = 0; buffer_x < buffer_width; buffer_x++)
 			{
-				for (i32 kx = -kr; kx <= kr; kx++)
+				u32 sum_red = 0, sum_green = 0, sum_blue = 0, sum_alpha = 0;
+				for (i32 sub_y = 0; sub_y < downscale; sub_y++)
 				{
-					f32 w = kweights[(ky + kr) * kd + (kx + kr)] * inv_wsum;
-					Vec4F32 s = _r_sw_tex_sample_rgba8(tex,
-						u0 + (f32)kx * du_tap,
-						v0 + (f32)ky * dv_tap,
-						1); // nearest; bilinear would cost 4× per tap
-					acc_r += s.x * w;
-					acc_g += s.y * w;
-					acc_b += s.z * w;
-					acc_a += s.w * w;
+					i32 screen_y = blur_y0 + ((i32)buffer_y << downscale_log2) + sub_y;
+					if (screen_y >= blur_y1) screen_y = blur_y1 - 1;
+					f32 v = params->src.min.y +
+					        ((f32)screen_y + 0.5f - params->dst.min.y) * v_per_pixel;
+					i32 texel_y = (i32)(v * (f32)(texture->size.y - 1) + 0.5f);
+					if (texel_y < 0) texel_y = 0;
+					if (texel_y >= texture->size.y) texel_y = texture->size.y - 1;
+
+					for (i32 sub_x = 0; sub_x < downscale; sub_x++)
+					{
+						i32 screen_x = blur_x0 + (buffer_x << downscale_log2) + sub_x;
+						if (screen_x >= blur_x1) screen_x = blur_x1 - 1;
+						f32 u = params->src.min.x +
+						        ((f32)screen_x + 0.5f - params->dst.min.x) * u_per_pixel;
+						i32 texel_x = (i32)(u * (f32)(texture->size.x - 1) + 0.5f);
+						if (texel_x < 0) texel_x = 0;
+						if (texel_x >= texture->size.x) texel_x = texture->size.x - 1;
+
+						u8 *texel = texture_pixels +
+						            ((usize)texel_y * texture->size.x + texel_x) * 4;
+						sum_red   += texel[0];
+						sum_green += texel[1];
+						sum_blue  += texel[2];
+						sum_alpha += texel[3];
+					}
 				}
+				buffer_row[buffer_x * 4 + 0] = (u8)(sum_red   >> (2 * downscale_log2));
+				buffer_row[buffer_x * 4 + 1] = (u8)(sum_green >> (2 * downscale_log2));
+				buffer_row[buffer_x * 4 + 2] = (u8)(sum_blue  >> (2 * downscale_log2));
+				buffer_row[buffer_x * 4 + 3] = (u8)(sum_alpha >> (2 * downscale_log2));
 			}
 
-			// Pack blurred RGB and use blurred alpha for blend_mode-aware write
-			u32 src_rgb = _r_sw_pack_color(v4f(acc_r, acc_g, acc_b, 0.f));
-			u32 src_a8  = (u32)(acc_a * 255.f + 0.5f);
-			if (src_a8 > 255) src_a8 = 255;
-			_r_sw_blend_pixel(&win->pixels[(usize)y * win->width + (usize)x],
-							  src_rgb, src_a8, blend_mode, 1.f);
+			if (buffer_stride != buffer_width)
+				mem_zero(buffer_row + (usize)buffer_width * 4,
+				         (usize)(buffer_stride - buffer_width) * 4);
+		}
+
+		_r_sw_box_blur_horizontal(buffer_a, buffer_b, buffer_width, buffer_stride, radius_x,
+		                          row_first, row_opl);
+		_r_sw_box_blur_horizontal(buffer_b, buffer_a, buffer_width, buffer_stride, radius_x,
+		                          row_first, row_opl);
+		_r_sw_box_blur_horizontal(buffer_a, buffer_b, buffer_width, buffer_stride, radius_x,
+		                          row_first, row_opl);
+	}
+
+	lane_sync();
+
+	/* NOTE(yago.aispuro): fase por columnas. El reparto va en bloques de r_sw_blur_column_block
+	 * sobre el stride ya alineado, de forma que ningun lane escribe en el bloque de otro */
+	{
+		usize block_first, block_opl;
+		lane_range((usize)(buffer_stride / r_sw_blur_column_block), &block_first, &block_opl);
+		usize column_first = block_first * r_sw_blur_column_block;
+		usize column_opl   = block_opl   * r_sw_blur_column_block;
+
+		_r_sw_box_blur_vertical(buffer_b, buffer_a, buffer_stride, buffer_height, radius_y,
+		                        column_first, column_opl);
+		_r_sw_box_blur_vertical(buffer_a, buffer_b, buffer_stride, buffer_height, radius_y,
+		                        column_first, column_opl);
+		_r_sw_box_blur_vertical(buffer_b, buffer_a, buffer_stride, buffer_height, radius_y,
+		                        column_first, column_opl);
+	}
+
+	lane_sync();
+
+	{
+		i32 composite_x0 = blur_x0 > (i32)clip.min.x ? blur_x0 : (i32)clip.min.x;
+		i32 composite_y0 = blur_y0 > (i32)clip.min.y ? blur_y0 : (i32)clip.min.y;
+		i32 composite_x1 = blur_x1 < (i32)clip.max.x ? blur_x1 : (i32)clip.max.x;
+		i32 composite_y1 = blur_y1 < (i32)clip.max.y ? blur_y1 : (i32)clip.max.y;
+
+		for (i32 y = composite_y0; y < composite_y1; y++)
+		{
+			u32 *destination_row = win->pixels + (usize)y * win->width;
+			for (i32 x = composite_x0; x < composite_x1; x++)
+			{
+				u8 blurred[4];
+				if (downscale_log2 == 0)
+				{
+					u8 *source = buffer_a +
+					             ((usize)(y - blur_y0) * buffer_stride + (usize)(x - blur_x0)) * 4;
+					blurred[0] = source[0];
+					blurred[1] = source[1];
+					blurred[2] = source[2];
+					blurred[3] = source[3];
+				}
+				else
+				{
+					i32 fixed_x = (((x - blur_x0) * 256 + 128) >> downscale_log2) - 128;
+					i32 fixed_y = (((y - blur_y0) * 256 + 128) >> downscale_log2) - 128;
+					if (fixed_x < 0) fixed_x = 0;
+					if (fixed_y < 0) fixed_y = 0;
+
+					i32 sample_x0 = fixed_x >> 8, weight_x = fixed_x & 255;
+					i32 sample_y0 = fixed_y >> 8, weight_y = fixed_y & 255;
+					i32 sample_x1 = sample_x0 + 1;
+					i32 sample_y1 = sample_y0 + 1;
+					if (sample_x0 >= buffer_width)  sample_x0 = buffer_width  - 1;
+					if (sample_x1 >= buffer_width)  sample_x1 = buffer_width  - 1;
+					if (sample_y0 >= buffer_height) sample_y0 = buffer_height - 1;
+					if (sample_y1 >= buffer_height) sample_y1 = buffer_height - 1;
+
+					u8 *top_left     = buffer_a + ((usize)sample_y0 * buffer_stride + sample_x0) * 4;
+					u8 *top_right    = buffer_a + ((usize)sample_y0 * buffer_stride + sample_x1) * 4;
+					u8 *bottom_left  = buffer_a + ((usize)sample_y1 * buffer_stride + sample_x0) * 4;
+					u8 *bottom_right = buffer_a + ((usize)sample_y1 * buffer_stride + sample_x1) * 4;
+
+					for (i32 channel = 0; channel < 4; channel++)
+					{
+						i32 top    = top_left[channel]    * (256 - weight_x) +
+						             top_right[channel]   * weight_x;
+						i32 bottom = bottom_left[channel] * (256 - weight_x) +
+						             bottom_right[channel] * weight_x;
+						blurred[channel] =
+							(u8)((top * (256 - weight_y) + bottom * weight_y) >> 16);
+					}
+				}
+
+				u32 packed_rgb = ((u32)blurred[0] << 16) | ((u32)blurred[1] << 8) | (u32)blurred[2];
+				_r_sw_blend_pixel(destination_row + x, packed_rgb, blurred[3], blend_mode, 1.f);
+			}
 		}
 	}
 
-	release_scratch(scratch);
+	lane_sync();
 }
 
 #ifdef VKDA_WIN

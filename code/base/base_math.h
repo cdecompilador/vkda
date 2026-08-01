@@ -59,6 +59,8 @@ root_function Vec2S32 v2s32(i32 x, i32 y);
 root_function Rng2S32 rng2s32(Vec2S32 mn, Vec2S32 mx);
 
 root_function Mat3x3F32 mat3x3f_identity(void);
+root_function Mat3x3F32 mat3x3f_translate(Vec2F32 offset);
+root_function Mat3x3F32 mat3x3f_scale(Vec2F32 scale);
 root_function Mat3x3F32 mat3x3f_mul(Mat3x3F32 a, Mat3x3F32 b);
 root_function Mat4x4F32 mat4x4f_identity(void);
 root_function Mat4x4F32 mat4x4f_mul(Mat4x4F32 a, Mat4x4F32 b);

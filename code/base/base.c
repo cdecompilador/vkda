@@ -915,6 +915,24 @@ mat3x3f_identity(void)
 }
 
 root_function Mat3x3F32
+mat3x3f_translate(Vec2F32 offset)
+{
+	Mat3x3F32 r = mat3x3f_identity();
+	r.v[0][2] = offset.x;
+	r.v[1][2] = offset.y;
+	return r;
+}
+
+root_function Mat3x3F32
+mat3x3f_scale(Vec2F32 scale)
+{
+	Mat3x3F32 r = mat3x3f_identity();
+	r.v[0][0] = scale.x;
+	r.v[1][1] = scale.y;
+	return r;
+}
+
+root_function Mat3x3F32
 mat3x3f_mul(Mat3x3F32 a, Mat3x3F32 b)
 {
 	Mat3x3F32 r = {0};

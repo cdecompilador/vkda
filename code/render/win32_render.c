@@ -15,6 +15,14 @@ r_window_equip(Arena *arena)
 		r_frame_pool[i].target.pixels = (u32 *)os_mem_reserve(0, mb(64));
 	}
 
+	/* NOTE(yago.aispuro): los buffers de blur son globales y no por frame porque dr_tick garantiza
+	 * que solo se rasteriza un frame a la vez; los scratch arenas no valen aqui (4mb, NoChain, y
+	 * con afinidad de lane) */
+	g_r_sw_blur_buffer_reserved  = mb(64);
+	g_r_sw_blur_buffer_a         = (u8 *)os_mem_reserve(0, g_r_sw_blur_buffer_reserved);
+	g_r_sw_blur_buffer_b         = (u8 *)os_mem_reserve(0, g_r_sw_blur_buffer_reserved);
+	g_r_sw_blur_buffer_committed = 0;
+
 	R_Handle h = {0};
 	h.v = (u64)(usize)win;
 	return h;
@@ -26,6 +34,8 @@ r_window_unequip(R_Handle window)
 	(void)window;
 	for (u32 i = 0; i < R_FRAME_COUNT; i++)
 		os_mem_release(r_frame_pool[i].target.pixels, r_frame_pool[i].target.pixels_reserved);
+	os_mem_release(g_r_sw_blur_buffer_a, g_r_sw_blur_buffer_reserved);
+	os_mem_release(g_r_sw_blur_buffer_b, g_r_sw_blur_buffer_reserved);
 }
 
 root_function void
@@ -52,6 +62,16 @@ r_window_resize_target(R_Handle window, R_Frame *frame)
 	os_mem_commit(target->pixels, new_size);
 	target->width  = width;
 	target->height = height;
+
+	/* NOTE(yago.aispuro): el buffer de blur nunca supera el viewport, mas el margen del stride
+	 * alineado a r_sw_blur_column_block */
+	usize blur_size = (usize)(width + r_sw_blur_column_block) * height * sizeof(u32);
+	if (blur_size > g_r_sw_blur_buffer_committed)
+	{
+		os_mem_commit(g_r_sw_blur_buffer_a, blur_size);
+		os_mem_commit(g_r_sw_blur_buffer_b, blur_size);
+		g_r_sw_blur_buffer_committed = blur_size;
+	}
 }
 
 internal_function void
@@ -155,7 +175,7 @@ r_frame_rasterize(R_Frame *frame)
 					if (pass->kind == R_PassKind_UI)
 						_r_sw_rasterize_rect(target, (R_Rect2DInst *)inst_ptr, &group->params, clip, pass->blend_mode);
 					else
-						_r_sw_rasterize_gizmo(target, (R_GizmoInst *)inst_ptr, clip, pass->blend_mode);
+						_r_sw_rasterize_gizmo(target, (R_GizmoInst *)inst_ptr, &group->params, clip, pass->blend_mode);
 				}
 			}
 		}
@@ -177,14 +197,14 @@ r_frame_rasterize(R_Frame *frame)
 			usize bx = xvpl * c + (c < xleft ? c : xleft);
 			line.p0 = v2f((float)bx, 0.f);
 			line.p1 = v2f((float)bx, (float)target->height - 1.f);
-			_r_sw_rasterize_gizmo(target, &line, full_clip, R_BlendMode_None);
+			_r_sw_rasterize_gizmo(target, &line, 0, full_clip, R_BlendMode_None);
 		}
 		for (usize r = 1; r < grid_rows; r++)
 		{
 			usize by = yvpl * r + (r < yleft ? r : yleft);
 			line.p0 = v2f(0.f,                       (float)by);
 			line.p1 = v2f((float)target->width - 1.f, (float)by);
-			_r_sw_rasterize_gizmo(target, &line, full_clip, R_BlendMode_None);
+			_r_sw_rasterize_gizmo(target, &line, 0, full_clip, R_BlendMode_None);
 		}
 
 		for (R_PassNode *dbg_pass = passes->first; dbg_pass != 0; dbg_pass = dbg_pass->next)
@@ -224,13 +244,13 @@ r_frame_rasterize(R_Frame *frame)
 						bb_line.color = dbg_yellow;
 						Rng2F32 sbb = gi->bounds;
 						bb_line.p0 = v2f(sbb.min.x, sbb.min.y); bb_line.p1 = v2f(sbb.max.x, sbb.min.y);
-						_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+						_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 						bb_line.p0 = v2f(sbb.max.x, sbb.min.y); bb_line.p1 = v2f(sbb.max.x, sbb.max.y);
-						_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+						_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 						bb_line.p0 = v2f(sbb.max.x, sbb.max.y); bb_line.p1 = v2f(sbb.min.x, sbb.max.y);
-						_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+						_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 						bb_line.p0 = v2f(sbb.min.x, sbb.max.y); bb_line.p1 = v2f(sbb.min.x, sbb.min.y);
-						_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+						_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 
 						for (SplineBucket *sb = gi->spline_first; sb != 0; sb = sb->next)
 						{
@@ -244,18 +264,18 @@ r_frame_rasterize(R_Frame *frame)
 								Rng2F32 seg_bb = bezier3_bounds(q0, q1, q2, q3);
 								bb_line.color = dbg_yellow;
 								bb_line.p0 = v2f(seg_bb.min.x, seg_bb.min.y); bb_line.p1 = v2f(seg_bb.max.x, seg_bb.min.y);
-								_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+								_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 								bb_line.p0 = v2f(seg_bb.max.x, seg_bb.min.y); bb_line.p1 = v2f(seg_bb.max.x, seg_bb.max.y);
-								_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+								_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 								bb_line.p0 = v2f(seg_bb.max.x, seg_bb.max.y); bb_line.p1 = v2f(seg_bb.min.x, seg_bb.max.y);
-								_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+								_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 								bb_line.p0 = v2f(seg_bb.min.x, seg_bb.max.y); bb_line.p1 = v2f(seg_bb.min.x, seg_bb.min.y);
-								_r_sw_rasterize_gizmo(target, &bb_line, full_clip, R_BlendMode_None);
+								_r_sw_rasterize_gizmo(target, &bb_line, 0, full_clip, R_BlendMode_None);
 
 								dbg_line.p0 = q0; dbg_line.p1 = q1;
-								_r_sw_rasterize_gizmo(target, &dbg_line, full_clip, R_BlendMode_None);
+								_r_sw_rasterize_gizmo(target, &dbg_line, 0, full_clip, R_BlendMode_None);
 								dbg_line.p0 = q2; dbg_line.p1 = q3;
-								_r_sw_rasterize_gizmo(target, &dbg_line, full_clip, R_BlendMode_None);
+								_r_sw_rasterize_gizmo(target, &dbg_line, 0, full_clip, R_BlendMode_None);
 
 								Vec2F32 pts[4] = {q0, q1, q2, q3};
 								for (u32 pi = 0; pi < 4; pi++)
